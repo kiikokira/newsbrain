@@ -12,6 +12,7 @@ import type { Overview } from "../lib/schemas";
 import { db, type EdgeEntry } from "../lib/db";
 import { CANDIDATE_THRESHOLD } from "../lib/graph";
 import { buildExcerpts, dedupeKey } from "../lib/cache";
+import { isHierarchicalInput } from "../lib/chunk";
 import { saveArticle } from "../lib/repo/articles";
 
 export type AnalyzeStage = "要約" | "束ね" | "要点" | "背景" | "完了";
@@ -135,7 +136,7 @@ function proposeRelationsFireAndForget(
   })();
 }
 
-const INITIAL_PROGRESS: AnalyzeProgress = { stage: "要約", done: 0, total: 4 };
+const INITIAL_PROGRESS: AnalyzeProgress = { stage: "要約", done: 0, total: 3 };
 
 const INITIAL_STATE: AnalyzeState = {
   data: null,
@@ -171,6 +172,12 @@ export function useAnalyze() {
       // 同時実行1: 処理中は新規受付しない
       if (controllerRef.current) return null;
       const model = opts?.model?.trim() ?? "";
+      // 経路判定はサーバーと同一（lib/chunk共用）: 短文は高速3段階(total:3)、
+      // 長文のみ階層4段階。サーバーは単一fetchで進捗を配信しないため、以下の
+      // stage遷移は粗い目安であり、1/4〜4/4の厳密な完了率を主張しない。
+      // doneを飛ばさず 要約→束ね→要点→背景→完了 の順に進める。
+      const hierarchical = isHierarchicalInput(text);
+      const total = hierarchical ? 4 : 3;
       // 同一ハッシュ＋同一モデルは再推論せずキャッシュ表示
       const cached = dedupeRef.current.get(dedupeKey(text, model));
       if (cached) {
@@ -179,7 +186,7 @@ export function useAnalyze() {
           fromCache: true,
           error: null,
           busy: false,
-          progress: { stage: "完了", done: 4, total: 4 },
+          progress: { stage: "完了", done: total, total },
           articleId: null,
           analyzedAt: new Date().toISOString(),
         });
@@ -192,12 +199,14 @@ export function useAnalyze() {
         fromCache: false,
         error: null,
         busy: true,
-        progress: { stage: "要約", done: 0, total: 4 },
+        progress: { stage: "要約", done: 0, total },
         articleId: null,
         analyzedAt: null,
       });
       try {
-        setState((s) => ({ ...s, progress: { stage: "束ね", done: 1, total: 4 } }));
+        if (hierarchical) {
+          setState((s) => ({ ...s, progress: { stage: "束ね", done: 1, total: 4 } }));
+        }
         const res = await fetch("/api/analyze/overview", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -216,11 +225,18 @@ export function useAnalyze() {
             ...s,
             busy: false,
             error: message,
-            progress: { stage: "完了", done: 4, total: 4 },
+            progress: { stage: "完了", done: total, total },
           }));
           return null;
         }
-        setState((s) => ({ ...s, progress: { stage: "背景", done: 3, total: 4 } }));
+        // fetchは一括応答のため、ここで要点(短文1/3・長文2/4)→背景へ進める。
+        // 束ね→背景の直接遷移（done:2飛ばし）はしない。
+        setState((s) => ({
+          ...s,
+          progress: hierarchical
+            ? { stage: "要点", done: 2, total: 4 }
+            : { stage: "要点", done: 1, total: 3 },
+        }));
         const overview = data as Overview & { fromCache?: unknown };
         const result: Overview = {
           summary: overview.summary,
@@ -231,12 +247,16 @@ export function useAnalyze() {
         const fromCache = overview.fromCache === true;
         dedupeRef.current.set(dedupeKey(text, model), result);
         const analyzedAt = new Date().toISOString();
-        setState({
-          data: result,
+        if (!hierarchical) {
+          setState((s) => ({ ...s, progress: { stage: "背景", done: 2, total: 3 } }));
+        } else {
+          setState((s) => ({ ...s, progress: { stage: "背景", done: 3, total: 4 } }));
+        }
+        setState({          data: result,
           fromCache,
           error: null,
           busy: false,
-          progress: { stage: "完了", done: 4, total: 4 },
+          progress: { stage: "完了", done: total, total },
           articleId: null,
           analyzedAt,
         });
@@ -250,7 +270,7 @@ export function useAnalyze() {
           ...s,
           busy: false,
           error: "確認できない",
-          progress: { stage: "完了", done: 4, total: 4 },
+          progress: { stage: "完了", done: total, total },
         }));
         return null;
       } finally {

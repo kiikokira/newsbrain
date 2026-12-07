@@ -196,3 +196,55 @@ describe("hierarchical route", () => {
     expect(userContent.length).toBeLessThanOrEqual(3000 + 200);
   });
 });
+
+describe("hierarchical final fixes", () => {
+  beforeEach(async () => {
+    const { clearCache } = await import("../lib/cache");
+    clearCache();
+    mockedChatOllama.mockReset();
+    mockOverviewChat();
+  });
+
+  it("~1600字のtiny-tail2チャンクは高速3-call経路に残る", async () => {
+    const { chunkText, isHierarchicalInput } = await import("../lib/chunk");
+    const text = "あ".repeat(1600);
+    expect(chunkText(text)).toHaveLength(2);
+    expect(isHierarchicalInput(text)).toBe(false);
+    expect(isHierarchicalInput("あ".repeat(500))).toBe(false);
+    expect(isHierarchicalInput("あ".repeat(5000))).toBe(true);
+    const route = await import("../app/api/analyze/overview/route");
+    const res = await route.POST(await postOverview(text));
+    expect(res.status).toBe(200);
+    expect(mockedChatOllama).toHaveBeenCalledTimes(3);
+  });
+
+  it("階層fan-outは先頭6チャンクにcapされmutex占有が有界", async () => {
+    const { chunkText, MAX_HIERARCHICAL_CHUNKS } = await import("../lib/chunk");
+    expect(MAX_HIERARCHICAL_CHUNKS).toBe(6);
+    const text = "あ".repeat(20000);
+    expect(chunkText(text).length).toBeGreaterThan(6);
+    const route = await import("../app/api/analyze/overview/route");
+    const res = await route.POST(await postOverview(text));
+    expect(res.status).toBe(200);
+    // 6チャンク要約＋最終3段階＝9回（7件目以降は切り捨て）
+    expect(mockedChatOllama).toHaveBeenCalledTimes(9);
+  });
+
+  it("束ねは要約単位で丸ごと取り込み文を分断しない", async () => {
+    const route = await import("../app/api/analyze/overview/route");
+    // 2件目は上限超過のため丸ごと落とし、先頭1件のまま文を切らない
+    const bundled = route.buildIntermediateText([
+      "あ".repeat(2000),
+      "い".repeat(2000),
+    ]);
+    expect(bundled).toBe("あ".repeat(2000));
+    expect(bundled).not.toContain("い");
+    // 複数件が収まる場合は全件結合
+    expect(route.buildIntermediateText(["A。", "B。"], 100)).toBe("A。\n\nB。");
+    // 先頭1件だけで超過する場合は文境界で切り詰める
+    expect(
+      route.buildIntermediateText(["第一文。第二文。第三文。"], 7),
+    ).toBe("第一文。");
+    expect(route.buildIntermediateText([])).toBe("");
+  });
+});

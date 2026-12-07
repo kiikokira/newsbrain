@@ -1,6 +1,7 @@
 /**
- * サーバー専用: 概要分析（単一チャンクは要約→要点→背景の3段階、
- * 複数チャンクは各チャンク要約→束ね→要約→要点→背景の階層実行）。
+ * サーバー専用: 概要分析（短文は要約→要点→背景の3段階、
+ * 2000字以上の長文は各チャンク要約→束ね→要約→要点→背景の階層実行。
+ * 要約対象は先頭6チャンクに cap し、mutex占有を有界にする）。
  * ブラウザから直接Ollamaを呼ばず、通信は lib/ollama-server の
  * 共有ヘルパー chatOllama（Task 2のchat経路と共用）に集約する。
  * 同時実行1（サーバー内ミューテックス）、前方chunk優先、24hキャッシュ、
@@ -17,7 +18,12 @@ import {
   type ChatOllamaMessage,
 } from "../../../../lib/ollama-server";
 import { withSlot } from "../../../../lib/mutex";
-import { chunkText, pickPrimaryChunks } from "../../../../lib/chunk";
+import {
+  chunkText,
+  isHierarchicalInput,
+  MAX_HIERARCHICAL_CHUNKS,
+  pickPrimaryChunks,
+} from "../../../../lib/chunk";
 import { cacheGet, cacheKey, cacheSet, hashArticle } from "../../../../lib/cache";
 import {
   PROMPT_VERSION,
@@ -47,19 +53,49 @@ const NUM_PREDICT = 1024;
 /** 束ね中間文の上限（200字前後のチャンク要約を束ねる。設計書の微調整枠）。 */
 export const INTERMEDIATE_BUNDLE_LIMIT = 3000;
 
+/** 文末とみなす区切り（中間文の切り詰めを文境界に寄せるため）。 */
+const SENTENCE_ENDS = ["。", "！", "？", "\n"];
+
+/** 単独で上限を超えた要約を文境界で切り詰める（区切りがなければ硬切り）。 */
+function truncateAtSentenceBoundary(summary: string, cap: number): string {
+  if (cap <= 0) return "";
+  if (summary.length <= cap) return summary;
+  const head = summary.slice(0, cap);
+  let cut = -1;
+  for (const sep of SENTENCE_ENDS) {
+    cut = Math.max(cut, head.lastIndexOf(sep));
+  }
+  if (cut >= 0) return head.slice(0, cut + 1);
+  return head;
+}
+
 /**
- * チャンク要約を束ねて最終段階の入力にする。上限で切り詰め、空要素は除く。
- * 空配列は""を返し、呼び出し側は「確認できない」で偽結果なく扱う。
+ * チャンク要約を束ねて最終段階の入力にする。上限までは要約単位で丸ごと
+ * だけ取り込み、途中で切って文を分断しない（前方優先、超過分は落とす）。
+ * 先頭の1件だけで上限を超える場合のみ、その1件を文境界で切り詰める。
+ * 空要素は除き、空配列は""を返す。呼び出し側は「確認できない」で偽結果なく扱う。
  */
 export function buildIntermediateText(
   summaries: string[],
   limit: number = INTERMEDIATE_BUNDLE_LIMIT,
 ): string {
-  return summaries
-    .map((s) => s.trim())
-    .filter((s) => s !== "")
-    .join("\n\n")
-    .slice(0, Math.max(0, limit));
+  const cap = Math.max(0, limit);
+  const clean = summaries.map((s) => s.trim()).filter((s) => s !== "");
+  if (clean.length === 0 || cap === 0) return "";
+  const parts: string[] = [];
+  let len = 0;
+  for (const s of clean) {
+    const add = (parts.length === 0 ? 0 : 2) + s.length;
+    if (len + add > cap) {
+      // 次の1件が入らない: まだ何も入っていなければ文境界で切り詰め、
+      // そうでなければここで打ち切り（途中分割しない）。
+      if (parts.length === 0) return truncateAtSentenceBoundary(s, cap);
+      break;
+    }
+    parts.push(s);
+    len += add;
+  }
+  return parts.join("\n\n");
 }
 
 interface StageSchema<T> {
@@ -185,11 +221,14 @@ export async function POST(request: Request) {
         contextLen: env.contextLen,
         signal: request.signal,
       };
-      // 単一チャンクは従来通り3段階。2以上は各チャンク要約→束ね（上限3000字）→最終3段階。
+      // 単一チャンク相当（短文・tiny-tail）は従来通り3段階。階層経路は
+      // 有効入力で判定し、要約対象は先頭MAX_HIERARCHICAL_CHUNKS件に cap する。
+      // mutex占有中のLLM呼び出しは最大6+3回に有界。7件目以降の後方チャンクは
+      // 切り捨て（前方優先、対象3000〜5000字≒最大4チャンクに対する余裕）。
       let finalInput = primary;
-      if (chunks.length >= 2) {
+      if (isHierarchicalInput(text)) {
         const chunkSummaries: string[] = [];
-        for (const chunk of chunks) {
+        for (const chunk of chunks.slice(0, MAX_HIERARCHICAL_CHUNKS)) {
           // チャンク要約も SummarySchema＋修復再試行1回で検証する
           const c = await runStage(
             SummarySchema,
