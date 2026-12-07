@@ -148,8 +148,10 @@ export async function POST(request: Request) {
   if (chunks.length === 0) {
     return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 400 });
   }
-  // 前方chunk優先: 先頭から最大3件を入力予算内に収める
-  const primary = pickPrimaryChunks(chunks).join("\n\n").slice(0, inputBudgetChars(env.contextLen));
+  // 前方chunk優先: 全チャンクを入力予算内に収める（単一チャンクは従来通り）
+  const primary = pickPrimaryChunks(chunks, chunks.length)
+    .join("\n\n")
+    .slice(0, inputBudgetChars(env.contextLen));
 
   const key = cacheKey(hashArticle(text), model, PROMPT_VERSION);
   const cached = cacheGet<Overview>(key);

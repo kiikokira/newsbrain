@@ -4,7 +4,7 @@
  * 事実/背景/推測ラベル必須、不明は「確認できない」、JSONのみ出力。
  */
 
-export const PROMPT_VERSION = "overview-v2";
+export const PROMPT_VERSION = "overview-v3";
 
 const BASE_RULES = [
   "あなたは日本語ニュース学習アシスタントです。",
@@ -35,6 +35,23 @@ export const BACKGROUND_SYSTEM = [
 /** 概要プロンプトのユーザーメッセージ本文を作る。 */
 export function buildSummaryUserContent(chunk: string): string {
   return `【記事抜粋】\n${chunk}\n\n上記だけを根拠にスキーマ通りのJSONを出力してください。`;
+}
+
+/** チャンク要約ステージ用のsystem文面（各1500字→200字程度のJSON要約1件）。 */
+export const CHUNK_SUMMARY_SYSTEM = [
+  BASE_RULES,
+  '出力スキーマ: {"summary":string}',
+  "- summary: このチャンクの要旨を200字程度で。チャンクに書かれた事実のみ。「【事実】」で始める。",
+].join("\n");
+
+/** チャンク要約ステージ用のmessages配列を作る（SummarySchemaで検証可能な形）。 */
+export function buildChunkSummaryMessages(
+  chunk: string,
+): { role: string; content: string }[] {
+  return [
+    { role: "system", content: CHUNK_SUMMARY_SYSTEM },
+    { role: "user", content: buildSummaryUserContent(chunk) },
+  ];
 }
 
 /** 要約ステージ用のmessages配列を作る。 */

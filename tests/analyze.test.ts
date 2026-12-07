@@ -48,3 +48,20 @@ describe("analyze core", () => {
     clearCache();
   });
 });
+
+describe("hierarchical", () => {
+  it("5000字は3チャンク以上かつチャンク要約ビルダーを持つ", async () => {
+    const { chunkText } = await import("../lib/chunk");
+    expect(chunkText("あ".repeat(5000)).length).toBeGreaterThanOrEqual(3);
+    const prompts = await import("../lib/prompts");
+    expect(prompts.PROMPT_VERSION).toBe("overview-v3");
+    expect(typeof prompts.buildChunkSummaryMessages).toBe("function");
+    const messages = prompts.buildChunkSummaryMessages("あ".repeat(1500));
+    expect(messages.length).toBeGreaterThanOrEqual(2);
+    expect(messages.map((m) => m.content).join("\n")).toContain("summary");
+    const { SummarySchema } = await import("../lib/schemas");
+    expect(
+      SummarySchema.safeParse({ summary: "【事実】テスト要約。" }).success,
+    ).toBe(true);
+  });
+});
