@@ -8,14 +8,15 @@
  * analyzeAndSaveで分析→保存（公開日/分析日/保存日時を分離）を一括する。
  */
 import { useCallback, useRef, useState } from "react";
-import type { Overview } from "../lib/schemas";
-import { db, type EdgeEntry } from "../lib/db";
+import type { Overview, Quiz } from "../lib/schemas";
+import { QuizSchema } from "../lib/schemas";
+import { db, type EdgeEntry, type LearnEvent, type QuizEntry } from "../lib/db";
 import { CANDIDATE_THRESHOLD } from "../lib/graph";
 import { buildExcerpts, dedupeKey } from "../lib/cache";
 import { isHierarchicalInput } from "../lib/chunk";
 import { saveArticle } from "../lib/repo/articles";
 
-export type AnalyzeStage = "要約" | "束ね" | "要点" | "背景" | "完了";
+export type AnalyzeStage = "要約" | "束ね" | "要点" | "背景" | "問題" | "完了";
 
 export interface AnalyzeProgress {
   stage: AnalyzeStage;
@@ -49,6 +50,7 @@ export interface AnalyzeAndSaveResult {
   articleId: string;
   fromCache: boolean;
   analyzedAt: string;
+  quizCount: number;
 }
 
 function makeEdgeId(fromId: string, toId: string): string {
@@ -137,6 +139,93 @@ function proposeRelationsFireAndForget(
 }
 
 const INITIAL_PROGRESS: AnalyzeProgress = { stage: "要約", done: 0, total: 3 };
+
+/** 問題生成元の最終文（要約・要点・背景の結合）の上限。 */
+export const QUIZ_SOURCE_LIMIT = 3000;
+
+/** 最終文を作る: 要約＋要点＋背景を結合し上限で切る。サーバーはこの1回だけ呼ぶ。 */
+export function buildQuizSourceText(overview: Overview): string {
+  return [overview.summary, ...overview.points, overview.background]
+    .join("\n\n")
+    .slice(0, QUIZ_SOURCE_LIMIT);
+}
+
+function makeQuizId(articleId: string, index: number): string {
+  const rand =
+    typeof crypto !== "undefined" && "randomUUID" in crypto
+      ? crypto.randomUUID().slice(0, 8)
+      : Math.floor(Math.random() * 1e9).toString(36);
+  void articleId;
+  return `quiz-${Date.now()}-${index}-${rand}`;
+}
+
+/** Quiz検証済みデータをQuizEntry＋LearnEventに写す（1問1レコード）。 */
+export function toQuizRecords(
+  articleId: string,
+  quiz: Quiz,
+  now: Date = new Date(),
+): { quizzes: QuizEntry[]; events: LearnEvent[] } {
+  const dueAt = new Date(now.getTime() + 86_400_000).toISOString();
+  const quizzes: QuizEntry[] = [];
+  const events: LearnEvent[] = [];
+  quiz.questions.forEach((q, i) => {
+    const quizId = makeQuizId(articleId, i);
+    quizzes.push({
+      id: quizId,
+      articleId,
+      type: q.type,
+      question: q.question,
+      ...(q.choices ? { choices: [...q.choices] } : {}),
+      answer: q.answer,
+    });
+    events.push({
+      id: `learn-${quizId}`,
+      articleId,
+      kind: "quiz",
+      dueAt,
+      level: 1,
+    });
+  });
+  return { quizzes, events };
+}
+
+/**
+ * 最終文で `/api/analyze/quiz` を1回呼び、QuizSchema検証後に
+ * db.quizzes＋db.learnEventsへ保存する。失敗時は投げる（呼び出し側で
+ * 記事温存＋quizCount:0にする）。ブラウザからOllama直呼びはしない。
+ */
+export async function fetchAndSaveQuizzes(
+  articleId: string,
+  overview: Overview,
+  opts?: { model?: string },
+): Promise<number> {
+  const source = buildQuizSourceText(overview);
+  if (source.trim() === "") throw new Error("確認できない");
+  const model = opts?.model?.trim() ?? "";
+  const res = await fetch("/api/analyze/quiz", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      text: source,
+      ...(model !== "" ? { model } : {}),
+    }),
+  });
+  const data: unknown = await res.json().catch(() => null);
+  if (!res.ok) {
+    const message =
+      typeof data === "object" && data !== null && "message" in data
+        ? String((data as { message: unknown }).message)
+        : "確認できない";
+    throw new Error(message || "確認できない");
+  }
+  const parsed = QuizSchema.safeParse(data);
+  if (!parsed.success) throw new Error("確認できない");
+  const { quizzes, events } = toQuizRecords(articleId, parsed.data);
+  if (quizzes.length === 0) return 0;
+  await db.quizzes.bulkPut(quizzes);
+  await db.learnEvents.bulkPut(events);
+  return quizzes.length;
+}
 
 const INITIAL_STATE: AnalyzeState = {
   data: null,
@@ -322,10 +411,33 @@ export function useAnalyze() {
           points: [...r.overview.points],
           background: r.overview.background,
         });
-        setState((s) => ({ ...s, articleId: record.id, analyzedAt }));
+        const baseTotal = isHierarchicalInput(text) ? 4 : 3;
+        const quizTotal = baseTotal + 1;
+        setState((s) => ({
+          ...s,
+          articleId: record.id,
+          analyzedAt,
+          progress: { stage: "問題", done: baseTotal, total: quizTotal },
+        }));
+        // 保存直後の問題自動生成は記事保存の後・関連提案の前。失敗しても記事は残す。
+        let quizCount = 0;
+        try {
+          quizCount = await fetchAndSaveQuizzes(record.id, r.overview, {
+            model: input.model,
+          });
+        } catch {
+          setState((s) => ({ ...s, error: "確認できない" }));
+          quizCount = 0;
+        }
+        setState((s) => ({
+          ...s,
+          articleId: record.id,
+          analyzedAt,
+          progress: { stage: "完了", done: quizTotal, total: quizTotal },
+        }));
         // 保存直後の関連提案はfire-and-forget（失敗しても保存フローは壊さない）
         proposeRelationsFireAndForget(record.id, r.overview);
-        return { articleId: record.id, fromCache: r.fromCache, analyzedAt };
+        return { articleId: record.id, fromCache: r.fromCache, analyzedAt, quizCount };
       } catch {
         setState((s) => ({ ...s, error: "確認できない" }));
         return null;
