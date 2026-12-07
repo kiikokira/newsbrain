@@ -71,11 +71,11 @@ export async function saveArticle(input: SaveArticleInput): Promise<Article> {
     id: newId(),
     savedAt: now,
     updatedAt: now,
-    category: "その他",
-    excerpt: [],
-    fav: false,
-    memo: "",
     ...rest,
+    category: rest.category ?? "その他",
+    excerpt: rest.excerpt ?? [],
+    fav: rest.fav ?? false,
+    memo: rest.memo ?? "",
     title: rest.title,
   });
   await db.articles.put(record);
