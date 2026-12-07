@@ -88,6 +88,8 @@ export interface ChatOllamaArgs {
   options?: Record<string, unknown>;
   timeoutMs?: number;
   signal?: AbortSignal;
+  /** 思考モデル（qwen3.5等）の長い思考を止める。JSON分析は既定で無効。 */
+  think?: boolean;
 }
 
 export type OllamaChatErrorCode = "DOWN" | "NO_MODEL";
@@ -123,6 +125,7 @@ export async function chatOllama(args: ChatOllamaArgs): Promise<unknown> {
         model: args.model,
         messages: args.messages,
         stream: false,
+        think: args.think ?? false,
         ...(args.format ? { format: args.format } : {}),
         ...(args.options ? { options: args.options } : {}),
       }),

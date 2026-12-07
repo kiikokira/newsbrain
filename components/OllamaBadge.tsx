@@ -1,7 +1,7 @@
 import { getOllamaMessage, type OllamaStatusState } from "../lib/ollama";
 
 const LABEL: Record<OllamaStatusState, string> = {
-  connected: "接続中",
+  connected: "接続済み",
   checking: "確認中",
   down: "未接続",
   "no-model": "モデルなし",
