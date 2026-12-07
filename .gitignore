@@ -3,6 +3,9 @@ node_modules/
 .next/
 out/
 
+# superpowers scratch (ledger, briefs, review packages)
+.superpowers/
+
 # build / debug
 *.tsbuildinfo
 next-env.d.ts
