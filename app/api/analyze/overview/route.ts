@@ -1,5 +1,6 @@
 /**
- * サーバー専用: 概要分析（要約→要点→背景の3段階・順次実行）。
+ * サーバー専用: 概要分析（単一チャンクは要約→要点→背景の3段階、
+ * 複数チャンクは各チャンク要約→束ね→要約→要点→背景の階層実行）。
  * ブラウザから直接Ollamaを呼ばず、通信は lib/ollama-server の
  * 共有ヘルパー chatOllama（Task 2のchat経路と共用）に集約する。
  * 同時実行1（サーバー内ミューテックス）、前方chunk優先、24hキャッシュ、
@@ -22,6 +23,7 @@ import {
   PROMPT_VERSION,
   STAGE_RETRY_SUFFIX,
   buildBackgroundMessages,
+  buildChunkSummaryMessages,
   buildPointsMessages,
   buildSummaryMessages,
 } from "../../../../lib/prompts";
@@ -41,6 +43,24 @@ export const UNKNOWN_MESSAGE = "確認できない";
 
 const OLLAMA_TIMEOUT_MS = 120_000;
 const NUM_PREDICT = 1024;
+
+/** 束ね中間文の上限（200字前後のチャンク要約を束ねる。設計書の微調整枠）。 */
+export const INTERMEDIATE_BUNDLE_LIMIT = 3000;
+
+/**
+ * チャンク要約を束ねて最終段階の入力にする。上限で切り詰め、空要素は除く。
+ * 空配列は""を返し、呼び出し側は「確認できない」で偽結果なく扱う。
+ */
+export function buildIntermediateText(
+  summaries: string[],
+  limit: number = INTERMEDIATE_BUNDLE_LIMIT,
+): string {
+  return summaries
+    .map((s) => s.trim())
+    .filter((s) => s !== "")
+    .join("\n\n")
+    .slice(0, Math.max(0, limit));
+}
 
 interface StageSchema<T> {
   safeParse(value: unknown):
@@ -165,18 +185,35 @@ export async function POST(request: Request) {
         contextLen: env.contextLen,
         signal: request.signal,
       };
+      // 単一チャンクは従来通り3段階。2以上は各チャンク要約→束ね（上限3000字）→最終3段階。
+      let finalInput = primary;
+      if (chunks.length >= 2) {
+        const chunkSummaries: string[] = [];
+        for (const chunk of chunks) {
+          // チャンク要約も SummarySchema＋修復再試行1回で検証する
+          const c = await runStage(
+            SummarySchema,
+            buildChunkSummaryMessages(chunk),
+            opts,
+          );
+          chunkSummaries.push(c.summary);
+        }
+        const intermediate = buildIntermediateText(chunkSummaries);
+        if (intermediate === "") throw new Error(UNKNOWN_MESSAGE);
+        finalInput = intermediate;
+      }
       // 段階1: 要約 → 段階2: 要点 → 段階3: 背景（順次実行）
-      const s1 = await runStage(SummarySchema, buildSummaryMessages(primary), opts);
+      const s1 = await runStage(SummarySchema, buildSummaryMessages(finalInput), opts);
       const summary = s1.summary.slice(0, 800);
       const s2 = await runStage(
         PointsSchema,
-        buildPointsMessages(primary, summary),
+        buildPointsMessages(finalInput, summary),
         opts,
       );
       const points = s2.points.map((p) => p.slice(0, 300));
       const s3 = await runStage(
         BackgroundSchema,
-        buildBackgroundMessages(primary, summary, points),
+        buildBackgroundMessages(finalInput, summary, points),
         opts,
       );
       const merged = OverviewSchema.safeParse({

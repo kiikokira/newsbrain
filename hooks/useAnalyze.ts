@@ -14,7 +14,7 @@ import { CANDIDATE_THRESHOLD } from "../lib/graph";
 import { buildExcerpts, dedupeKey } from "../lib/cache";
 import { saveArticle } from "../lib/repo/articles";
 
-export type AnalyzeStage = "要約" | "要点" | "背景" | "完了";
+export type AnalyzeStage = "要約" | "束ね" | "要点" | "背景" | "完了";
 
 export interface AnalyzeProgress {
   stage: AnalyzeStage;
@@ -135,7 +135,7 @@ function proposeRelationsFireAndForget(
   })();
 }
 
-const INITIAL_PROGRESS: AnalyzeProgress = { stage: "要約", done: 0, total: 3 };
+const INITIAL_PROGRESS: AnalyzeProgress = { stage: "要約", done: 0, total: 4 };
 
 const INITIAL_STATE: AnalyzeState = {
   data: null,
@@ -179,7 +179,7 @@ export function useAnalyze() {
           fromCache: true,
           error: null,
           busy: false,
-          progress: { stage: "完了", done: 3, total: 3 },
+          progress: { stage: "完了", done: 4, total: 4 },
           articleId: null,
           analyzedAt: new Date().toISOString(),
         });
@@ -192,12 +192,12 @@ export function useAnalyze() {
         fromCache: false,
         error: null,
         busy: true,
-        progress: { stage: "要約", done: 0, total: 3 },
+        progress: { stage: "要約", done: 0, total: 4 },
         articleId: null,
         analyzedAt: null,
       });
       try {
-        setState((s) => ({ ...s, progress: { stage: "要点", done: 1, total: 3 } }));
+        setState((s) => ({ ...s, progress: { stage: "束ね", done: 1, total: 4 } }));
         const res = await fetch("/api/analyze/overview", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -216,11 +216,11 @@ export function useAnalyze() {
             ...s,
             busy: false,
             error: message,
-            progress: { stage: "完了", done: 3, total: 3 },
+            progress: { stage: "完了", done: 4, total: 4 },
           }));
           return null;
         }
-        setState((s) => ({ ...s, progress: { stage: "背景", done: 2, total: 3 } }));
+        setState((s) => ({ ...s, progress: { stage: "背景", done: 3, total: 4 } }));
         const overview = data as Overview & { fromCache?: unknown };
         const result: Overview = {
           summary: overview.summary,
@@ -236,7 +236,7 @@ export function useAnalyze() {
           fromCache,
           error: null,
           busy: false,
-          progress: { stage: "完了", done: 3, total: 3 },
+          progress: { stage: "完了", done: 4, total: 4 },
           articleId: null,
           analyzedAt,
         });
@@ -250,7 +250,7 @@ export function useAnalyze() {
           ...s,
           busy: false,
           error: "確認できない",
-          progress: { stage: "完了", done: 3, total: 3 },
+          progress: { stage: "完了", done: 4, total: 4 },
         }));
         return null;
       } finally {
