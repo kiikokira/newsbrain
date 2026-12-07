@@ -50,7 +50,10 @@ export function isPrivateIp(ip: string): boolean {
     // IPv4射影アドレス ::ffff:a.b.c.d は内側のIPv4で判定
     const mapped = v.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
     if (mapped) return isPrivateIp(mapped[1]);
-    if (v.startsWith("fe80:")) return true; // リンクローカル
+    // リンクローカル fe80::/10（先頭10ビットが 1111111010）
+    const first = v.split(":")[0] ?? "";
+    const n = Number.parseInt(first, 16);
+    if (!Number.isNaN(n) && (n & 0xffc0) === 0xfe80) return true;
     if (v.startsWith("fc") || v.startsWith("fd")) return true; // ユニークローカル fc00::/7
     if (v.startsWith("ff")) return true; // マルチキャスト ff00::/8
     return false;
