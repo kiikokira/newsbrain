@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { listModels, resolveBaseUrl } from "../../../../lib/ollama";
+import { listModels, resolveBaseUrl } from "../../../../lib/ollama-server";
 
 export async function GET(request: Request) {
   const url = new URL(request.url);

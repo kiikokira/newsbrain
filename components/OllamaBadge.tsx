@@ -1,4 +1,4 @@
-import type { OllamaStatusState } from "../lib/ollama";
+import { getOllamaMessage, type OllamaStatusState } from "../lib/ollama";
 
 const LABEL: Record<OllamaStatusState, string> = {
   connected: "接続中",
@@ -18,16 +18,6 @@ const STYLE: Record<OllamaStatusState, string> = {
   busy: "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300",
   error: "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300",
 };
-
-export function getOllamaMessage(state: OllamaStatusState): string | null {
-  if (state === "down") {
-    return "Ollamaに接続できません。Ollamaを起動してから、もう一度お試しください。";
-  }
-  if (state === "no-model") {
-    return "AIモデルが見つかりません。Ollamaにモデルをインストールしてください。";
-  }
-  return null;
-}
 
 export default function OllamaBadge({ state }: { state: OllamaStatusState }) {
   const message = getOllamaMessage(state);

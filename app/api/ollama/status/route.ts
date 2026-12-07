@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
-import { checkOllama, classifyStatus, resolveBaseUrl } from "../../../../lib/ollama";
+import { classifyStatus } from "../../../../lib/ollama";
+import { checkOllama, resolveBaseUrl } from "../../../../lib/ollama-server";
 
 export async function GET(request: Request) {
   const url = new URL(request.url);
@@ -8,13 +9,15 @@ export async function GET(request: Request) {
     const result = await checkOllama(override);
     const state = classifyStatus(result, false);
     return NextResponse.json({
+      ok: result.ok,
       state,
       models: result.models,
       baseUrl: resolveBaseUrl(override),
     });
   } catch {
+    const state = classifyStatus(undefined, false, true);
     return NextResponse.json(
-      { state: "error", models: [], message: "確認できない" },
+      { ok: false, state, models: [], message: "確認できない" },
       { status: 500 },
     );
   }

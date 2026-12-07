@@ -1,4 +1,9 @@
-import { getEnv } from "./env";
+/**
+ * クライアント安全モジュール: 型・状態分類・表示文言のみ。
+ * 直接のOllama通信（fetch）は含まない。ブラウザからOllamaを呼ぶ場合は
+ * 必ずNext.jsサーバー（`/api/ollama/*`）経由にし、直接fetchする処理は
+ * サーバー専用モジュールに置くこと。
+ */
 
 export type OllamaStatusState =
   | "connected"
@@ -13,80 +18,49 @@ export interface OllamaCheckResult {
   models: string[];
 }
 
-/** 接続テスト結果＋処理中フラグから表示用状態を決める。 */
+const ALL_STATES: readonly OllamaStatusState[] = [
+  "connected",
+  "checking",
+  "down",
+  "no-model",
+  "busy",
+  "error",
+];
+
+/** サーバー応答の state 文字列を検証する。不正値は受け付けない。 */
+export function isOllamaStatusState(value: unknown): value is OllamaStatusState {
+  return (
+    typeof value === "string" &&
+    (ALL_STATES as readonly string[]).includes(value)
+  );
+}
+
+/**
+ * 6状態すべてをこの関数だけで決める。
+ * - busy=true → "busy"（処理中表示）
+ * - failed=true → "error"（通信自体が成立しなかった）
+ * - resultなし → "checking"（未取得）
+ * - resultあり → ok/models で down/no-model/connected
+ */
 export function classifyStatus(
-  result: { ok: boolean; models: string[] },
+  result: { ok: boolean; models: string[] } | null | undefined,
   busy: boolean,
+  failed = false,
 ): OllamaStatusState {
   if (busy) return "busy";
+  if (failed) return "error";
+  if (result === null || result === undefined) return "checking";
   if (!result.ok) return "down";
   if (result.models.length === 0) return "no-model";
   return "connected";
 }
 
-/** 呼出毎の上書きが無ければ env の既定値を返す。 */
-export function resolveBaseUrl(override?: string): string {
-  const raw = (override ?? "").trim() || getEnv().ollamaBaseUrl;
-  return raw.replace(/\/+$/, "");
-}
-
-/** SSRF防止: Ollama宛は localhost のみ許可する。 */
-export function assertLocalOllamaUrl(baseUrl: string): void {
-  const url = new URL(baseUrl);
-  if (url.protocol !== "http:" && url.protocol !== "https:") {
-    throw new Error("OllamaのURLが不正です");
+export function getOllamaMessage(state: OllamaStatusState): string | null {
+  if (state === "down") {
+    return "Ollamaに接続できません。Ollamaを起動してから、もう一度お試しください。";
   }
-  const host = url.hostname.toLowerCase();
-  if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1") {
-    throw new Error("Ollamaへの接続はlocalhostのみ許可されています");
+  if (state === "no-model") {
+    return "AIモデルが見つかりません。Ollamaにモデルをインストールしてください。";
   }
-}
-
-function extractModelNames(data: unknown): string[] {
-  if (typeof data !== "object" || data === null) return [];
-  const models = (data as { models?: unknown }).models;
-  if (!Array.isArray(models)) return [];
-  const names: string[] = [];
-  for (const m of models) {
-    if (typeof m === "object" && m !== null) {
-      const name = (m as { name?: unknown }).name;
-      if (typeof name === "string" && name.length > 0) names.push(name);
-    }
-  }
-  return names;
-}
-
-async function fetchTags(
-  base: string,
-  timeoutMs: number,
-): Promise<{ res: Response } | { res: null }> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(`${base}/api/tags`, {
-      signal: controller.signal,
-      cache: "no-store",
-    });
-    return { res };
-  } catch {
-    return { res: null };
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-/** サーバー専用: `/api/tags` で疎通確認する。タイムアウト8秒。 */
-export async function checkOllama(baseUrl?: string): Promise<OllamaCheckResult> {
-  const base = resolveBaseUrl(baseUrl);
-  assertLocalOllamaUrl(base);
-  const { res } = await fetchTags(base, 8000);
-  if (res === null || !res.ok) return { ok: false, models: [] };
-  const data: unknown = await res.json().catch(() => null);
-  return { ok: true, models: extractModelNames(data) };
-}
-
-/** サーバー専用: モデル名一覧を返す。疎通不可時は空配列。 */
-export async function listModels(baseUrl?: string): Promise<string[]> {
-  const result = await checkOllama(baseUrl);
-  return result.ok ? result.models : [];
+  return null;
 }

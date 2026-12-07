@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import OllamaBadge, { getOllamaMessage } from "../../components/OllamaBadge";
+import OllamaBadge from "../../components/OllamaBadge";
 import { useOllamaStatus } from "../../hooks/useOllamaStatus";
 import { getEnv } from "../../lib/env";
 import {
@@ -142,30 +142,30 @@ export default function SettingsPage() {
       ]);
       setModels(modelList);
       if (!statusRes.ok) {
-        setTestState("error");
+        setTestState(classifyStatus(undefined, false, true));
         return;
       }
       const data = (await statusRes.json()) as {
-        state?: OllamaStatusState;
-        models?: string[];
+        ok?: unknown;
+        models?: unknown;
       };
-      const list = Array.isArray(data.models) ? data.models : modelList;
-      if (
-        data.state === "connected" ||
-        data.state === "down" ||
-        data.state === "no-model"
-      ) {
-        setTestState(data.state);
-      } else {
-        setTestState(
-          classifyStatus({ ok: true, models: list }, false),
-        );
-      }
+      const list = Array.isArray(data.models)
+        ? (data.models as unknown[]).filter(
+            (m): m is string => typeof m === "string",
+          )
+        : modelList;
+      const ok = data.ok === true;
+      setTestState(
+        classifyStatus(
+          ok ? { ok, models: list } : { ok: false, models: [] },
+          false,
+        ),
+      );
       if (modelList.length > 0 && !modelList.includes(model)) {
         setModel(modelList[0]);
       }
     } catch {
-      setTestState("error");
+      setTestState(classifyStatus(undefined, false, true));
     } finally {
       setTesting(false);
     }
@@ -189,8 +189,6 @@ export default function SettingsPage() {
     setSaving(false);
     setNotice("設定を保存しました。");
   }
-
-  const testMessage = testState ? getOllamaMessage(testState) : null;
 
   return (
     <section className="flex flex-col gap-4">
@@ -302,11 +300,6 @@ export default function SettingsPage() {
         {testState && (
           <div className="flex flex-col gap-1">
             <OllamaBadge state={testState} />
-            {testMessage ? null : testState === "error" ? (
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                確認できない
-              </p>
-            ) : null}
           </div>
         )}
         {notice && (

@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { getEnv } from "../../../../lib/env";
-import { assertLocalOllamaUrl, resolveBaseUrl } from "../../../../lib/ollama";
+import { assertLocalOllamaUrl, resolveBaseUrl } from "../../../../lib/ollama-server";
 
 interface ChatMessage {
   role: string;
