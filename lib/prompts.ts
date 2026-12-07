@@ -164,3 +164,31 @@ export function buildQuizMessages(chunk: string): { role: string; content: strin
     },
   ];
 }
+
+export const GRADE_PROMPT_VERSION = "grade-v1";
+
+export const GRADE_SYSTEM = [
+  BASE_RULES,
+  '出力スキーマ: {"score":0-100の整数,"reason":string}',
+  "- score: 利用者の解答を模範解答・採点基準に照らして0〜100の整数で採点する。趣旨が合えば言い換えは正解とする。事実誤り・根拠不足は減点する。",
+  "- reason: 採点理由を日本語で1〜2文、200字以内で書く。「【事実】/【背景】/【推測】」のいずれかで始める。",
+  "- 70点以上が合格の目安だが、合否は決めずscoreとreasonだけを出す。",
+].join("\n");
+
+/** 記述採点用のmessages配列を作る。 */
+export function buildGradeMessages(
+  answer: string,
+  rubric: string,
+  question?: string,
+): { role: string; content: string }[] {
+  const header = question?.trim()
+    ? `【問題】\n${question.trim()}\n\n`
+    : "";
+  return [
+    { role: "system", content: GRADE_SYSTEM },
+    {
+      role: "user",
+      content: `${header}【模範解答・採点基準】\n${rubric}\n\n【利用者の解答】\n${answer}\n\n上記だけを根拠にスキーマ通りのJSONを出力してください。`,
+    },
+  ];
+}

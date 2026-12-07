@@ -61,6 +61,7 @@ export interface AttemptEntry {
   articleId: string;
   correct: boolean;
   score?: number;
+  reason?: string;
   at: string;
 }
 
