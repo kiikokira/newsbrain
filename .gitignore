@@ -1,0 +1,11 @@
+# newsbrain / dependencies
+node_modules/
+.next/
+out/
+
+# build / debug
+*.tsbuildinfo
+next-env.d.ts
+
+# env
+.env*.local
