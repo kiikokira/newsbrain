@@ -143,8 +143,7 @@ export function buildImpactsMessages(chunk: string): { role: string; content: st
   ];
 }
 
-/** 展望ステージ用のmessages配列を作る。 */
-export function buildOutlookMessages(chunk: string): { role: string; content: string }[] {
+/** 展望ステージ用のmessages配列を作る。 */export function buildOutlookMessages(chunk: string): { role: string; content: string }[] {
   return [
     { role: "system", content: OUTLOOK_SYSTEM },
     {
@@ -189,6 +188,32 @@ export function buildGradeMessages(
     {
       role: "user",
       content: `${header}【模範解答・採点基準】\n${rubric}\n\n【利用者の解答】\n${answer}\n\n上記だけを根拠にスキーマ通りのJSONを出力してください。`,
+    },
+  ];
+}
+
+export const RELATIONS_PROMPT_VERSION = "relations-v1";
+
+export const RELATIONS_SYSTEM = [
+  BASE_RULES,
+  '出力スキーマ: {"edges":[{"toId":string,"type":("同一テーマ"|"因果"|"共通技術"|"社会影響"|"対立"|"歴史"),"reason":string,"score":0〜1の数値}]}',
+  "- edges: 新着記事と関連する既存記事への辺だけを挙げる。無関係なら空配列にする。",
+  "- type: 6種（同一テーマ/因果/共通技術/社会影響/対立/歴史）のいずれか。",
+  "- reason: 関連の根拠を日本語1〜2文で書く。確認できない事項は「確認できない」と書く。",
+  "- score: 関連の強さを0〜1で付ける（0.6以上が接続の目安、0.4〜0.6は候補、0.4未満は破棄）。",
+  "- toIdは候補一覧のIDと完全一致させる。候補にないIDは出さない。",
+].join("\n");
+
+/** 関連提案用のmessages配列を作る。 */
+export function buildRelationsMessages(
+  article: string,
+  candidates: string,
+): { role: string; content: string }[] {
+  return [
+    { role: "system", content: RELATIONS_SYSTEM },
+    {
+      role: "user",
+      content: `【新着記事】\n${article}\n\n【既存記事の候補一覧】\n${candidates}\n\n上記だけを根拠にスキーマ通りのJSONを出力してください。`,
     },
   ];
 }

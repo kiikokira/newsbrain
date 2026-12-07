@@ -79,8 +79,7 @@ export const OutlookSchema = z.object({
 export type Outlook = z.infer<typeof OutlookSchema>;
 
 /** 問題形式。各型1問以上が必須。 */
-export const QUIZ_TYPES = ["choice", "truefalse", "short"] as const;
-export type QuizType = (typeof QUIZ_TYPES)[number];
+export const QUIZ_TYPES = ["choice", "truefalse", "short"] as const;export type QuizType = (typeof QUIZ_TYPES)[number];
 
 const QuizQuestionSchema = z
   .object({
@@ -105,3 +104,27 @@ export const QuizSchema = z
     { message: "各型1問以上が必要です" },
   );
 export type Quiz = z.infer<typeof QuizSchema>;
+
+/** 関連の型6種（同一テーマ/因果/共通技術/社会影響/対立/歴史）。根拠文必須。 */
+export const RELATION_TYPES = [
+  "同一テーマ",
+  "因果",
+  "共通技術",
+  "社会影響",
+  "対立",
+  "歴史",
+] as const;
+export type RelationType = (typeof RELATION_TYPES)[number];
+
+export const RelationEdgeSchema = z.object({
+  toId: nonEmpty,
+  type: z.enum(RELATION_TYPES),
+  reason: nonEmpty.max(500),
+  score: z.number().min(0).max(1),
+});
+export type RelationEdge = z.infer<typeof RelationEdgeSchema>;
+
+export const RelationsSchema = z.object({
+  edges: z.array(RelationEdgeSchema).max(20),
+});
+export type Relations = z.infer<typeof RelationsSchema>;
