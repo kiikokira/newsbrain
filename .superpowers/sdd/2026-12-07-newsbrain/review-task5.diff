@@ -1,0 +1,1054 @@
+diff --git a/app/api/analyze/impacts/route.ts b/app/api/analyze/impacts/route.ts
+new file mode 100644
+index 0000000..aa58392
+--- /dev/null
++++ b/app/api/analyze/impacts/route.ts
+@@ -0,0 +1,186 @@
++/**
++ * サーバー専用: 影響分析（社会/経済/技術/国際/日本の5視点、無関係は省略）。
++ * 通信は lib/ollama-server の共有ヘルパー chatOllama に集約し、
++ * 直接fetchしない。同時実行1（サーバー内ミューテックス）、
++ * 前方chunk優先、24hキャッシュ、format:"json"＋Zod検証＋修復再試行1回。
++ * AI不通時は指定文言のみで偽結果なし。
++ */
++import { NextResponse } from "next/server";
++import { getEnv } from "../../../../lib/env";
++import {
++  assertLocalOllamaUrl,
++  chatOllama,
++  OllamaChatError,
++  resolveBaseUrl,
++  type ChatOllamaMessage,
++} from "../../../../lib/ollama-server";
++import { chunkText, pickPrimaryChunks } from "../../../../lib/chunk";
++import { cacheGet, cacheKey, cacheSet, hashArticle } from "../../../../lib/cache";
++import {
++  IMPACTS_PROMPT_VERSION,
++  STAGE_RETRY_SUFFIX,
++  buildImpactsMessages,
++} from "../../../../lib/prompts";
++import { ImpactsSchema, type Impacts } from "../../../../lib/schemas";
++
++export const OLLAMA_DOWN_MESSAGE =
++  "Ollamaに接続できません。Ollamaを起動してから、もう一度お試しください。";
++export const NO_MODEL_MESSAGE =
++  "AIモデルが見つかりません。Ollamaにモデルをインストールしてください。";
++export const UNKNOWN_MESSAGE = "確認できない";
++
++const OLLAMA_TIMEOUT_MS = 120_000;
++const NUM_PREDICT = 1024;
++
++interface StageCall {
++  base: string;
++  model: string;
++  contextLen: number;
++  signal: AbortSignal;
++}
++
++/** AI同時実行1のためのサーバー内ミューテックス。 */
++let tail: Promise<void> = Promise.resolve();
++async function withSlot<T>(fn: () => Promise<T>): Promise<T> {
++  const prev = tail;
++  let release!: () => void;
++  tail = new Promise<void>((resolve) => {
++    release = resolve;
++  });
++  await prev;
++  try {
++    return await fn();
++  } finally {
++    release();
++  }
++}
++
++/** 入力文字数の上限: contextから出力分を差し引いた概算（日本語2字≒1token）。 */
++export function inputBudgetChars(contextLen: number): number {
++  return Math.max(1500, (contextLen - NUM_PREDICT - 500) * 2);
++}
++
++function extractJson(text: string): unknown {
++  const raw = text.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
++  const start = raw.indexOf("{");
++  const end = raw.lastIndexOf("}");
++  if (start < 0 || end <= start) throw new Error("JSONとして読めませんでした");
++  return JSON.parse(raw.slice(start, end + 1));
++}
++
++function extractContent(data: unknown): string {
++  const content = (data as { message?: { content?: unknown } } | null)?.message
++    ?.content;
++  if (typeof content !== "string" || content.trim() === "") {
++    throw new Error("JSONとして読めませんでした");
++  }
++  return content;
++}
++
++async function chatContent(
++  messages: ChatOllamaMessage[],
++  opts: StageCall,
++): Promise<string> {
++  const data = await chatOllama({
++    baseUrl: opts.base,
++    model: opts.model,
++    messages,
++    format: "json",
++    options: { num_ctx: opts.contextLen, num_predict: NUM_PREDICT },
++    timeoutMs: OLLAMA_TIMEOUT_MS,
++    signal: opts.signal,
++  });
++  return extractContent(data);
++}
++
++/** 影響分析を1段階で実行する。JSON崩れ時は修復再試行1回のみ。 */
++async function runImpacts(
++  messages: ChatOllamaMessage[],
++  opts: StageCall,
++): Promise<Impacts> {
++  const first = await chatContent(messages, opts);
++  try {
++    const parsed = ImpactsSchema.safeParse(extractJson(first));
++    if (parsed.success) return parsed.data;
++  } catch {
++    // 修復再試行へ
++  }
++  const second = await chatContent(
++    [
++      ...messages,
++      { role: "assistant", content: first },
++      { role: "user", content: STAGE_RETRY_SUFFIX },
++    ],
++    opts,
++  );
++  try {
++    const parsed = ImpactsSchema.safeParse(extractJson(second));
++    if (parsed.success) return parsed.data;
++  } catch {
++    // 下の共通失敗へ
++  }
++  throw new Error(UNKNOWN_MESSAGE);
++}
++
++export async function POST(request: Request) {
++  let body: { text?: unknown; model?: unknown; baseUrl?: unknown };
++  try {
++    body = (await request.json()) as typeof body;
++  } catch {
++    return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 400 });
++  }
++  if (typeof body.text !== "string" || body.text.trim() === "") {
++    return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 400 });
++  }
++  const text = body.text;
++  const env = getEnv();
++  const model = typeof body.model === "string" && body.model.trim() !== "" ? body.model.trim() : env.ollamaModel;
++  const base = resolveBaseUrl(typeof body.baseUrl === "string" ? body.baseUrl : undefined);
++  try {
++    assertLocalOllamaUrl(base);
++  } catch {
++    return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 400 });
++  }
++
++  const chunks = chunkText(text);
++  if (chunks.length === 0) {
++    return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 400 });
++  }
++  // 前方chunk優先: 先頭から最大3件を入力予算内に収める
++  const primary = pickPrimaryChunks(chunks).join("\n\n").slice(0, inputBudgetChars(env.contextLen));
++
++  const key = cacheKey(hashArticle(text), model, IMPACTS_PROMPT_VERSION);
++  const cached = cacheGet<Impacts>(key);
++  if (cached) return NextResponse.json({ ...cached, fromCache: true });
++
++  try {
++    const result = await withSlot(async (): Promise<Impacts> => {
++      const opts: StageCall = {
++        base,
++        model,
++        contextLen: env.contextLen,
++        signal: request.signal,
++      };
++      const data = await runImpacts(buildImpactsMessages(primary), opts);
++      return {
++        impacts: data.impacts.map((i) => ({
++          viewpoint: i.viewpoint,
++          content: i.content.slice(0, 600),
++        })),
++      };
++    });
++    cacheSet(key, result);
++    return NextResponse.json({ ...result, fromCache: false });
++  } catch (e) {
++    if (e instanceof OllamaChatError) {
++      const message =
++        e.code === "NO_MODEL" ? NO_MODEL_MESSAGE : OLLAMA_DOWN_MESSAGE;
++      return NextResponse.json({ message }, { status: 502 });
++    }
++    const message = e instanceof Error ? e.message : UNKNOWN_MESSAGE;
++    if (message === NO_MODEL_MESSAGE || message === OLLAMA_DOWN_MESSAGE) {
++      return NextResponse.json({ message }, { status: 502 });
++    }
++    return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 502 });
++  }
++}
+diff --git a/app/api/analyze/outlook/route.ts b/app/api/analyze/outlook/route.ts
+new file mode 100644
+index 0000000..e3d8a86
+--- /dev/null
++++ b/app/api/analyze/outlook/route.ts
+@@ -0,0 +1,184 @@
++/**
++ * サーバー専用: 展望分析（事実factsと予測predictionsを分離）。
++ * 通信は lib/ollama-server の共有ヘルパー chatOllama に集約し、
++ * 直接fetchしない。同時実行1（サーバー内ミューテックス）、
++ * 前方chunk優先、24hキャッシュ、format:"json"＋Zod検証＋修復再試行1回。
++ * AI不通時は指定文言のみで偽結果なし。
++ */
++import { NextResponse } from "next/server";
++import { getEnv } from "../../../../lib/env";
++import {
++  assertLocalOllamaUrl,
++  chatOllama,
++  OllamaChatError,
++  resolveBaseUrl,
++  type ChatOllamaMessage,
++} from "../../../../lib/ollama-server";
++import { chunkText, pickPrimaryChunks } from "../../../../lib/chunk";
++import { cacheGet, cacheKey, cacheSet, hashArticle } from "../../../../lib/cache";
++import {
++  OUTLOOK_PROMPT_VERSION,
++  STAGE_RETRY_SUFFIX,
++  buildOutlookMessages,
++} from "../../../../lib/prompts";
++import { OutlookSchema, type Outlook } from "../../../../lib/schemas";
++
++export const OLLAMA_DOWN_MESSAGE =
++  "Ollamaに接続できません。Ollamaを起動してから、もう一度お試しください。";
++export const NO_MODEL_MESSAGE =
++  "AIモデルが見つかりません。Ollamaにモデルをインストールしてください。";
++export const UNKNOWN_MESSAGE = "確認できない";
++
++const OLLAMA_TIMEOUT_MS = 120_000;
++const NUM_PREDICT = 1024;
++
++interface StageCall {
++  base: string;
++  model: string;
++  contextLen: number;
++  signal: AbortSignal;
++}
++
++/** AI同時実行1のためのサーバー内ミューテックス。 */
++let tail: Promise<void> = Promise.resolve();
++async function withSlot<T>(fn: () => Promise<T>): Promise<T> {
++  const prev = tail;
++  let release!: () => void;
++  tail = new Promise<void>((resolve) => {
++    release = resolve;
++  });
++  await prev;
++  try {
++    return await fn();
++  } finally {
++    release();
++  }
++}
++
++/** 入力文字数の上限: contextから出力分を差し引いた概算（日本語2字≒1token）。 */
++export function inputBudgetChars(contextLen: number): number {
++  return Math.max(1500, (contextLen - NUM_PREDICT - 500) * 2);
++}
++
++function extractJson(text: string): unknown {
++  const raw = text.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
++  const start = raw.indexOf("{");
++  const end = raw.lastIndexOf("}");
++  if (start < 0 || end <= start) throw new Error("JSONとして読めませんでした");
++  return JSON.parse(raw.slice(start, end + 1));
++}
++
++function extractContent(data: unknown): string {
++  const content = (data as { message?: { content?: unknown } } | null)?.message
++    ?.content;
++  if (typeof content !== "string" || content.trim() === "") {
++    throw new Error("JSONとして読めませんでした");
++  }
++  return content;
++}
++
++async function chatContent(
++  messages: ChatOllamaMessage[],
++  opts: StageCall,
++): Promise<string> {
++  const data = await chatOllama({
++    baseUrl: opts.base,
++    model: opts.model,
++    messages,
++    format: "json",
++    options: { num_ctx: opts.contextLen, num_predict: NUM_PREDICT },
++    timeoutMs: OLLAMA_TIMEOUT_MS,
++    signal: opts.signal,
++  });
++  return extractContent(data);
++}
++
++/** 展望分析を1段階で実行する。JSON崩れ時は修復再試行1回のみ。 */
++async function runOutlook(
++  messages: ChatOllamaMessage[],
++  opts: StageCall,
++): Promise<Outlook> {
++  const first = await chatContent(messages, opts);
++  try {
++    const parsed = OutlookSchema.safeParse(extractJson(first));
++    if (parsed.success) return parsed.data;
++  } catch {
++    // 修復再試行へ
++  }
++  const second = await chatContent(
++    [
++      ...messages,
++      { role: "assistant", content: first },
++      { role: "user", content: STAGE_RETRY_SUFFIX },
++    ],
++    opts,
++  );
++  try {
++    const parsed = OutlookSchema.safeParse(extractJson(second));
++    if (parsed.success) return parsed.data;
++  } catch {
++    // 下の共通失敗へ
++  }
++  throw new Error(UNKNOWN_MESSAGE);
++}
++
++export async function POST(request: Request) {
++  let body: { text?: unknown; model?: unknown; baseUrl?: unknown };
++  try {
++    body = (await request.json()) as typeof body;
++  } catch {
++    return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 400 });
++  }
++  if (typeof body.text !== "string" || body.text.trim() === "") {
++    return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 400 });
++  }
++  const text = body.text;
++  const env = getEnv();
++  const model = typeof body.model === "string" && body.model.trim() !== "" ? body.model.trim() : env.ollamaModel;
++  const base = resolveBaseUrl(typeof body.baseUrl === "string" ? body.baseUrl : undefined);
++  try {
++    assertLocalOllamaUrl(base);
++  } catch {
++    return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 400 });
++  }
++
++  const chunks = chunkText(text);
++  if (chunks.length === 0) {
++    return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 400 });
++  }
++  // 前方chunk優先: 先頭から最大3件を入力予算内に収める
++  const primary = pickPrimaryChunks(chunks).join("\n\n").slice(0, inputBudgetChars(env.contextLen));
++
++  const key = cacheKey(hashArticle(text), model, OUTLOOK_PROMPT_VERSION);
++  const cached = cacheGet<Outlook>(key);
++  if (cached) return NextResponse.json({ ...cached, fromCache: true });
++
++  try {
++    const result = await withSlot(async (): Promise<Outlook> => {
++      const opts: StageCall = {
++        base,
++        model,
++        contextLen: env.contextLen,
++        signal: request.signal,
++      };
++      const data = await runOutlook(buildOutlookMessages(primary), opts);
++      return {
++        facts: data.facts.map((f) => f.slice(0, 300)),
++        predictions: data.predictions.map((p) => p.slice(0, 300)),
++      };
++    });
++    cacheSet(key, result);
++    return NextResponse.json({ ...result, fromCache: false });
++  } catch (e) {
++    if (e instanceof OllamaChatError) {
++      const message =
++        e.code === "NO_MODEL" ? NO_MODEL_MESSAGE : OLLAMA_DOWN_MESSAGE;
++      return NextResponse.json({ message }, { status: 502 });
++    }
++    const message = e instanceof Error ? e.message : UNKNOWN_MESSAGE;
++    if (message === NO_MODEL_MESSAGE || message === OLLAMA_DOWN_MESSAGE) {
++      return NextResponse.json({ message }, { status: 502 });
++    }
++    return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 502 });
++  }
++}
+diff --git a/app/api/analyze/quiz/route.ts b/app/api/analyze/quiz/route.ts
+new file mode 100644
+index 0000000..ab6278d
+--- /dev/null
++++ b/app/api/analyze/quiz/route.ts
+@@ -0,0 +1,189 @@
++/**
++ * サーバー専用: 理解度問題生成（choice/truefalse/shortの各型1問以上）。
++ * 通信は lib/ollama-server の共有ヘルパー chatOllama に集約し、
++ * 直接fetchしない。同時実行1（サーバー内ミューテックス）、
++ * 前方chunk優先、24hキャッシュ、format:"json"＋Zod検証＋修復再試行1回。
++ * AI不通時は指定文言のみで偽結果なし。
++ */
++import { NextResponse } from "next/server";
++import { getEnv } from "../../../../lib/env";
++import {
++  assertLocalOllamaUrl,
++  chatOllama,
++  OllamaChatError,
++  resolveBaseUrl,
++  type ChatOllamaMessage,
++} from "../../../../lib/ollama-server";
++import { chunkText, pickPrimaryChunks } from "../../../../lib/chunk";
++import { cacheGet, cacheKey, cacheSet, hashArticle } from "../../../../lib/cache";
++import {
++  QUIZ_PROMPT_VERSION,
++  STAGE_RETRY_SUFFIX,
++  buildQuizMessages,
++} from "../../../../lib/prompts";
++import { QuizSchema, type Quiz } from "../../../../lib/schemas";
++
++export const OLLAMA_DOWN_MESSAGE =
++  "Ollamaに接続できません。Ollamaを起動してから、もう一度お試しください。";
++export const NO_MODEL_MESSAGE =
++  "AIモデルが見つかりません。Ollamaにモデルをインストールしてください。";
++export const UNKNOWN_MESSAGE = "確認できない";
++
++const OLLAMA_TIMEOUT_MS = 120_000;
++const NUM_PREDICT = 2048;
++
++interface StageCall {
++  base: string;
++  model: string;
++  contextLen: number;
++  signal: AbortSignal;
++}
++
++/** AI同時実行1のためのサーバー内ミューテックス。 */
++let tail: Promise<void> = Promise.resolve();
++async function withSlot<T>(fn: () => Promise<T>): Promise<T> {
++  const prev = tail;
++  let release!: () => void;
++  tail = new Promise<void>((resolve) => {
++    release = resolve;
++  });
++  await prev;
++  try {
++    return await fn();
++  } finally {
++    release();
++  }
++}
++
++/** 入力文字数の上限: contextから出力分を差し引いた概算（日本語2字≒1token）。 */
++export function inputBudgetChars(contextLen: number): number {
++  return Math.max(1500, (contextLen - NUM_PREDICT - 500) * 2);
++}
++
++function extractJson(text: string): unknown {
++  const raw = text.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
++  const start = raw.indexOf("{");
++  const end = raw.lastIndexOf("}");
++  if (start < 0 || end <= start) throw new Error("JSONとして読めませんでした");
++  return JSON.parse(raw.slice(start, end + 1));
++}
++
++function extractContent(data: unknown): string {
++  const content = (data as { message?: { content?: unknown } } | null)?.message
++    ?.content;
++  if (typeof content !== "string" || content.trim() === "") {
++    throw new Error("JSONとして読めませんでした");
++  }
++  return content;
++}
++
++async function chatContent(
++  messages: ChatOllamaMessage[],
++  opts: StageCall,
++): Promise<string> {
++  const data = await chatOllama({
++    baseUrl: opts.base,
++    model: opts.model,
++    messages,
++    format: "json",
++    options: { num_ctx: opts.contextLen, num_predict: NUM_PREDICT },
++    timeoutMs: OLLAMA_TIMEOUT_MS,
++    signal: opts.signal,
++  });
++  return extractContent(data);
++}
++
++/** 理解度問題を1段階で実行する。JSON崩れ時は修復再試行1回のみ。 */
++async function runQuiz(
++  messages: ChatOllamaMessage[],
++  opts: StageCall,
++): Promise<Quiz> {
++  const first = await chatContent(messages, opts);
++  try {
++    const parsed = QuizSchema.safeParse(extractJson(first));
++    if (parsed.success) return parsed.data;
++  } catch {
++    // 修復再試行へ
++  }
++  const second = await chatContent(
++    [
++      ...messages,
++      { role: "assistant", content: first },
++      { role: "user", content: STAGE_RETRY_SUFFIX },
++    ],
++    opts,
++  );
++  try {
++    const parsed = QuizSchema.safeParse(extractJson(second));
++    if (parsed.success) return parsed.data;
++  } catch {
++    // 下の共通失敗へ
++  }
++  throw new Error(UNKNOWN_MESSAGE);
++}
++
++export async function POST(request: Request) {
++  let body: { text?: unknown; model?: unknown; baseUrl?: unknown };
++  try {
++    body = (await request.json()) as typeof body;
++  } catch {
++    return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 400 });
++  }
++  if (typeof body.text !== "string" || body.text.trim() === "") {
++    return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 400 });
++  }
++  const text = body.text;
++  const env = getEnv();
++  const model = typeof body.model === "string" && body.model.trim() !== "" ? body.model.trim() : env.ollamaModel;
++  const base = resolveBaseUrl(typeof body.baseUrl === "string" ? body.baseUrl : undefined);
++  try {
++    assertLocalOllamaUrl(base);
++  } catch {
++    return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 400 });
++  }
++
++  const chunks = chunkText(text);
++  if (chunks.length === 0) {
++    return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 400 });
++  }
++  // 前方chunk優先: 先頭から最大3件を入力予算内に収める
++  const primary = pickPrimaryChunks(chunks).join("\n\n").slice(0, inputBudgetChars(env.contextLen));
++
++  const key = cacheKey(hashArticle(text), model, QUIZ_PROMPT_VERSION);
++  const cached = cacheGet<Quiz>(key);
++  if (cached) return NextResponse.json({ ...cached, fromCache: true });
++
++  try {
++    const result = await withSlot(async (): Promise<Quiz> => {
++      const opts: StageCall = {
++        base,
++        model,
++        contextLen: env.contextLen,
++        signal: request.signal,
++      };
++      const data = await runQuiz(buildQuizMessages(primary), opts);
++      return {
++        questions: data.questions.map((q) => ({
++          type: q.type,
++          question: q.question.slice(0, 300),
++          ...(q.choices ? { choices: q.choices.map((c) => c.slice(0, 200)) } : {}),
++          answer: q.answer.slice(0, 300),
++          explanation: q.explanation.slice(0, 600),
++        })),
++      };
++    });
++    cacheSet(key, result);
++    return NextResponse.json({ ...result, fromCache: false });
++  } catch (e) {
++    if (e instanceof OllamaChatError) {
++      const message =
++        e.code === "NO_MODEL" ? NO_MODEL_MESSAGE : OLLAMA_DOWN_MESSAGE;
++      return NextResponse.json({ message }, { status: 502 });
++    }
++    const message = e instanceof Error ? e.message : UNKNOWN_MESSAGE;
++    if (message === NO_MODEL_MESSAGE || message === OLLAMA_DOWN_MESSAGE) {
++      return NextResponse.json({ message }, { status: 502 });
++    }
++    return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 502 });
++  }
++}
+diff --git a/app/api/analyze/terms/route.ts b/app/api/analyze/terms/route.ts
+new file mode 100644
+index 0000000..53aceea
+--- /dev/null
++++ b/app/api/analyze/terms/route.ts
+@@ -0,0 +1,191 @@
++/**
++ * サーバー専用: 用語解説（指定用語のみ・レベル別に再生成）。
++ * 通信は lib/ollama-server の共有ヘルパー chatOllama に集約し、
++ * 直接fetchしない。同時実行1（サーバー内ミューテックス）、
++ * 前方chunk優先、24hキャッシュ、format:"json"＋Zod検証＋修復再試行1回。
++ * AI不通時は指定文言のみで偽結果なし。
++ */
++import { NextResponse } from "next/server";
++import { getEnv } from "../../../../lib/env";
++import {
++  assertLocalOllamaUrl,
++  chatOllama,
++  OllamaChatError,
++  resolveBaseUrl,
++  type ChatOllamaMessage,
++} from "../../../../lib/ollama-server";
++import { chunkText, pickPrimaryChunks } from "../../../../lib/chunk";
++import { cacheGet, cacheKey, cacheSet, hashArticle } from "../../../../lib/cache";
++import {
++  STAGE_RETRY_SUFFIX,
++  TERMS_PROMPT_VERSION,
++  buildTermsMessages,
++} from "../../../../lib/prompts";
++import { TERM_LEVELS, TermSchema, type Term, type TermLevel } from "../../../../lib/schemas";
++
++export const OLLAMA_DOWN_MESSAGE =
++  "Ollamaに接続できません。Ollamaを起動してから、もう一度お試しください。";
++export const NO_MODEL_MESSAGE =
++  "AIモデルが見つかりません。Ollamaにモデルをインストールしてください。";
++export const UNKNOWN_MESSAGE = "確認できない";
++
++const OLLAMA_TIMEOUT_MS = 120_000;
++const NUM_PREDICT = 1024;
++
++interface StageCall {
++  base: string;
++  model: string;
++  contextLen: number;
++  signal: AbortSignal;
++}
++
++/** AI同時実行1のためのサーバー内ミューテックス。 */
++let tail: Promise<void> = Promise.resolve();
++async function withSlot<T>(fn: () => Promise<T>): Promise<T> {
++  const prev = tail;
++  let release!: () => void;
++  tail = new Promise<void>((resolve) => {
++    release = resolve;
++  });
++  await prev;
++  try {
++    return await fn();
++  } finally {
++    release();
++  }
++}
++
++/** 入力文字数の上限: contextから出力分を差し引いた概算（日本語2字≒1token）。 */
++export function inputBudgetChars(contextLen: number): number {
++  return Math.max(1500, (contextLen - NUM_PREDICT - 500) * 2);
++}
++
++function extractJson(text: string): unknown {
++  const raw = text.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
++  const start = raw.indexOf("{");
++  const end = raw.lastIndexOf("}");
++  if (start < 0 || end <= start) throw new Error("JSONとして読めませんでした");
++  return JSON.parse(raw.slice(start, end + 1));
++}
++
++function extractContent(data: unknown): string {
++  const content = (data as { message?: { content?: unknown } } | null)?.message
++    ?.content;
++  if (typeof content !== "string" || content.trim() === "") {
++    throw new Error("JSONとして読めませんでした");
++  }
++  return content;
++}
++
++async function chatContent(
++  messages: ChatOllamaMessage[],
++  opts: StageCall,
++): Promise<string> {
++  const data = await chatOllama({
++    baseUrl: opts.base,
++    model: opts.model,
++    messages,
++    format: "json",
++    options: { num_ctx: opts.contextLen, num_predict: NUM_PREDICT },
++    timeoutMs: OLLAMA_TIMEOUT_MS,
++    signal: opts.signal,
++  });
++  return extractContent(data);
++}
++
++/** 用語解説を1段階で実行する。JSON崩れ時は修復再試行1回のみ。 */
++async function runTerm(
++  messages: ChatOllamaMessage[],
++  opts: StageCall,
++): Promise<Term> {
++  const first = await chatContent(messages, opts);
++  try {
++    const parsed = TermSchema.safeParse(extractJson(first));
++    if (parsed.success) return parsed.data;
++  } catch {
++    // 修復再試行へ
++  }
++  const second = await chatContent(
++    [
++      ...messages,
++      { role: "assistant", content: first },
++      { role: "user", content: STAGE_RETRY_SUFFIX },
++    ],
++    opts,
++  );
++  try {
++    const parsed = TermSchema.safeParse(extractJson(second));
++    if (parsed.success) return parsed.data;
++  } catch {
++    // 下の共通失敗へ
++  }
++  throw new Error(UNKNOWN_MESSAGE);
++}
++
++export async function POST(request: Request) {
++  let body: { text?: unknown; term?: unknown; level?: unknown; model?: unknown; baseUrl?: unknown };
++  try {
++    body = (await request.json()) as typeof body;
++  } catch {
++    return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 400 });
++  }
++  if (typeof body.text !== "string" || body.text.trim() === "") {
++    return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 400 });
++  }
++  if (typeof body.term !== "string" || body.term.trim() === "") {
++    return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 400 });
++  }
++  if (typeof body.level !== "string" || !(TERM_LEVELS as readonly string[]).includes(body.level)) {
++    return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 400 });
++  }
++  const text = body.text;
++  const term = body.term.trim();
++  const level = body.level as TermLevel;
++  const env = getEnv();
++  const model = typeof body.model === "string" && body.model.trim() !== "" ? body.model.trim() : env.ollamaModel;
++  const base = resolveBaseUrl(typeof body.baseUrl === "string" ? body.baseUrl : undefined);
++  try {
++    assertLocalOllamaUrl(base);
++  } catch {
++    return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 400 });
++  }
++
++  const chunks = chunkText(text);
++  if (chunks.length === 0) {
++    return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 400 });
++  }
++  // 前方chunk優先: 先頭から最大3件を入力予算内に収める
++  const primary = pickPrimaryChunks(chunks).join("\n\n").slice(0, inputBudgetChars(env.contextLen));
++
++  // レベル切替時は当該用語のみ再生成するため、用語＋レベルをキーに含める
++  const key = cacheKey(hashArticle(`${text}\n${term}\n${level}`), model, TERMS_PROMPT_VERSION);
++  const cached = cacheGet<Term>(key);
++  if (cached) return NextResponse.json({ ...cached, fromCache: true });
++
++  try {
++    const result = await withSlot(async (): Promise<Term> => {
++      const opts: StageCall = {
++        base,
++        model,
++        contextLen: env.contextLen,
++        signal: request.signal,
++      };
++      const data = await runTerm(buildTermsMessages(primary, term, level), opts);
++      // 用語とレベルはリクエスト指定を正とし、解説のみAI生成を使う
++      return { term, level, explanation: data.explanation.slice(0, 1200) };
++    });
++    cacheSet(key, result);
++    return NextResponse.json({ ...result, fromCache: false });
++  } catch (e) {
++    if (e instanceof OllamaChatError) {
++      const message =
++        e.code === "NO_MODEL" ? NO_MODEL_MESSAGE : OLLAMA_DOWN_MESSAGE;
++      return NextResponse.json({ message }, { status: 502 });
++    }
++    const message = e instanceof Error ? e.message : UNKNOWN_MESSAGE;
++    if (message === NO_MODEL_MESSAGE || message === OLLAMA_DOWN_MESSAGE) {
++      return NextResponse.json({ message }, { status: 502 });
++    }
++    return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 502 });
++  }
++}
+diff --git a/lib/prompts.ts b/lib/prompts.ts
+index d3e2f7e..0288837 100644
+--- a/lib/prompts.ts
++++ b/lib/prompts.ts
+@@ -73,10 +73,94 @@ export function buildBackgroundMessages(
+     },
+   ];
+ }
+ 
+ /** JSON崩れ時の修復再試行用に追加する指示。 */
+ export const STAGE_RETRY_SUFFIX =
+   "前回の出力はJSONとして検証できませんでした。スキーマ通りのJSONだけを再出力してください。";
+ 
+ /** 旧名エイリアス。 */
+ export const OVERVIEW_RETRY_SUFFIX = STAGE_RETRY_SUFFIX;
++
++export const TERMS_PROMPT_VERSION = "terms-v1";
++export const IMPACTS_PROMPT_VERSION = "impacts-v1";
++export const OUTLOOK_PROMPT_VERSION = "outlook-v1";
++export const QUIZ_PROMPT_VERSION = "quiz-v1";
++
++export const TERMS_SYSTEM = [
++  BASE_RULES,
++  '出力スキーマ: {"term":string,"level":("初級"|"中級"|"上級"),"explanation":string}',
++  "- term: 指定された用語そのまま。",
++  "- level: 指定されたレベルそのまま（初級=中学生にも分かる平易さ、中級=高校〜大学生向け、上級=専門的な厳密さ）。",
++  "- explanation: 指定レベルの難しさで200〜400字の解説。「【事実】/【背景】/【推測】」のいずれかで始める。指定用語以外の用語解説は含めない。",
++].join("\n");
++
++export const IMPACTS_SYSTEM = [
++  BASE_RULES,
++  '出力スキーマ: {"impacts":[{"viewpoint":("社会"|"経済"|"技術"|"国際"|"日本"),"content":string}]}',
++  "- impacts: 社会/経済/技術/国際/日本の5視点のうち、記事と関係する視点だけを1件ずつ書く。無関係の視点は省略する。各contentは100〜300字で「【事実】/【背景】/【推測】」のいずれかで始める。",
++].join("\n");
++
++export const OUTLOOK_SYSTEM = [
++  BASE_RULES,
++  '出力スキーマ: {"facts":string[],"predictions":string[]}',
++  "- facts: 記事に書かれた確定事項・現状を1件以上。各件は「【事実】」で始める。",
++  "- predictions: 記事を根拠にした今後の展開の予測を1件以上。各件は「【推測】」で始める。事実と予測を混ぜない。確認できない事項は「確認できない」と書く。",
++].join("\n");
++
++export const QUIZ_SYSTEM = [
++  BASE_RULES,
++  '出力スキーマ: {"questions":[{"type":("choice"|"truefalse"|"short"),"question":string,"choices":string[],"answer":string,"explanation":string}]}',
++  "- questions: choice（選択式）・truefalse（○×）・short（短答）の各型を1問以上含める。",
++  "- choice型はchoicesを2件以上付け、answerはchoicesのいずれかと完全一致させる。",
++  "- truefalse型のanswerは「○」か「×」のいずれかにする。choicesは不要。",
++  "- short型のanswerは短い正答または「確認できない」にする。choicesは不要。",
++  "- explanation: 正誤の根拠を記事の範囲で説明する。記事にない事項を正答にしない。",
++].join("\n");
++
++/** 用語ステージ用のmessages配列を作る（当該用語のみ再生成）。 */
++export function buildTermsMessages(
++  chunk: string,
++  term: string,
++  level: string,
++): { role: string; content: string }[] {
++  return [
++    { role: "system", content: TERMS_SYSTEM },
++    {
++      role: "user",
++      content: `【記事抜粋】\n${chunk}\n\n【対象用語】\n${term}\n\n【レベル】\n${level}\n\n上記だけを根拠に、対象用語の解説をスキーマ通りのJSONで出力してください。`,
++    },
++  ];
++}
++
++/** 影響ステージ用のmessages配列を作る。 */
++export function buildImpactsMessages(chunk: string): { role: string; content: string }[] {
++  return [
++    { role: "system", content: IMPACTS_SYSTEM },
++    {
++      role: "user",
++      content: `【記事抜粋】\n${chunk}\n\n上記だけを根拠にスキーマ通りのJSONを出力してください。`,
++    },
++  ];
++}
++
++/** 展望ステージ用のmessages配列を作る。 */
++export function buildOutlookMessages(chunk: string): { role: string; content: string }[] {
++  return [
++    { role: "system", content: OUTLOOK_SYSTEM },
++    {
++      role: "user",
++      content: `【記事抜粋】\n${chunk}\n\n上記だけを根拠にスキーマ通りのJSONを出力してください。事実と予測を分離してください。`,
++    },
++  ];
++}
++
++/** 問題ステージ用のmessages配列を作る。 */
++export function buildQuizMessages(chunk: string): { role: string; content: string }[] {
++  return [
++    { role: "system", content: QUIZ_SYSTEM },
++    {
++      role: "user",
++      content: `【記事抜粋】\n${chunk}\n\n上記だけを根拠にスキーマ通りのJSONを出力してください。各型1問以上を含めてください。`,
++    },
++  ];
++}
+diff --git a/lib/schemas.ts b/lib/schemas.ts
+index e376f56..5ddbb47 100644
+--- a/lib/schemas.ts
++++ b/lib/schemas.ts
+@@ -1,13 +1,13 @@
+ /**
+  * 分析スキーマ検証（クライアント安全: zodのみ、fetch/envなし）。
+- * OllamaのJSON出力を検証する。Task 5で Term/Quiz 等を同ファイルに追加する。
++ * OllamaのJSON出力を検証する。
+  */
+ import { z } from "zod";
+ 
+ export const PROVENANCE_VALUES = ["article", "general", "inferred"] as const;
+ 
+ const nonEmpty = z.string().trim().min(1);
+ 
+ const pointsWithProvenance = {
+   points: z.array(nonEmpty).min(3).max(5),
+   provenance: z.array(z.enum(PROVENANCE_VALUES)),
+@@ -31,10 +31,77 @@ export const BackgroundSchema = z.object({
+ export const OverviewSchema = z
+   .object({
+     summary: nonEmpty,
+     ...pointsWithProvenance,
+     background: nonEmpty,
+   })
+   .refine(sameLength, { message: "provenanceはpointsと同件数必要です" });
+ 
+ export type Overview = z.infer<typeof OverviewSchema>;
+ export type Provenance = Overview["provenance"][number];
++
++/** 用語レベル3段階。切替時は当該用語のみ再生成する。 */
++export const TERM_LEVELS = ["初級", "中級", "上級"] as const;
++export type TermLevel = (typeof TERM_LEVELS)[number];
++
++export const TermSchema = z.object({
++  term: nonEmpty,
++  level: z.enum(TERM_LEVELS),
++  explanation: nonEmpty,
++});
++export type Term = z.infer<typeof TermSchema>;
++
++/** 影響の5視点。記事と無関係の視点は省略する。 */
++export const IMPACT_VIEWPOINTS = ["社会", "経済", "技術", "国際", "日本"] as const;
++export type ImpactViewpoint = (typeof IMPACT_VIEWPOINTS)[number];
++
++export const ImpactsSchema = z
++  .object({
++    impacts: z
++      .array(
++        z.object({
++          viewpoint: z.enum(IMPACT_VIEWPOINTS),
++          content: nonEmpty,
++        }),
++      )
++      .min(1)
++      .max(IMPACT_VIEWPOINTS.length),
++  })
++  .refine((v) => new Set(v.impacts.map((i) => i.viewpoint)).size === v.impacts.length, {
++    message: "viewpointの重複は許可しません",
++  });
++export type Impacts = z.infer<typeof ImpactsSchema>;
++
++/** 展望は事実と予測を分離する。 */
++export const OutlookSchema = z.object({
++  facts: z.array(nonEmpty).min(1),
++  predictions: z.array(nonEmpty).min(1),
++});
++export type Outlook = z.infer<typeof OutlookSchema>;
++
++/** 問題形式。各型1問以上が必須。 */
++export const QUIZ_TYPES = ["choice", "truefalse", "short"] as const;
++export type QuizType = (typeof QUIZ_TYPES)[number];
++
++const QuizQuestionSchema = z
++  .object({
++    type: z.enum(QUIZ_TYPES),
++    question: nonEmpty,
++    choices: z.array(nonEmpty).optional(),
++    answer: nonEmpty,
++    explanation: nonEmpty,
++  })
++  .refine(
++    (v) =>
++      v.type !== "choice" || (v.choices !== undefined && v.choices.length >= 2),
++    { message: "choice型はchoicesを2件以上必要とします" },
++  );
++
++export const QuizSchema = z
++  .object({
++    questions: z.array(QuizQuestionSchema).min(QUIZ_TYPES.length),
++  })
++  .refine(
++    (v) => QUIZ_TYPES.every((t) => v.questions.some((q) => q.type === t)),
++    { message: "各型1問以上が必要です" },
++  );
++export type Quiz = z.infer<typeof QuizSchema>;
+diff --git a/tests/analyze2.test.ts b/tests/analyze2.test.ts
+new file mode 100644
+index 0000000..f41567b
+--- /dev/null
++++ b/tests/analyze2.test.ts
+@@ -0,0 +1,78 @@
++import { describe, it, expect } from "vitest";
++import {
++  ImpactsSchema,
++  OutlookSchema,
++  QuizSchema,
++  TermSchema,
++} from "../lib/schemas";
++
++const validTerm = {
++  term: "量的緩和",
++  level: "初級",
++  explanation: "【事実】中央銀行が国債などを買って市場にお金を流す政策である。",
++};
++
++const validImpacts = {
++  impacts: [
++    { viewpoint: "経済", content: "【事実】金利が下がり投資が促される。" },
++    { viewpoint: "社会", content: "【背景】雇用への波及が期待される。" },
++  ],
++};
++
++const validOutlook = {
++  facts: ["【事実】記事に書かれた確定事項である。"],
++  predictions: ["【推測】今後の展開の予測である。"],
++};
++
++const validQuiz = {
++  questions: [
++    {
++      type: "choice",
++      question: "記事の要点として正しいものはどれか。",
++      choices: ["選択肢A", "選択肢B", "選択肢C"],
++      answer: "選択肢A",
++      explanation: "記事の要点に基づく解説である。",
++    },
++    {
++      type: "truefalse",
++      question: "記事は事実と断定している。",
++      answer: "×",
++      explanation: "推測であるため誤りという解説である。",
++    },
++    {
++      type: "short",
++      question: "記事の背景を一言で述べよ。",
++      answer: "確認できない",
++      explanation: "記事に根拠がない場合の解説である。",
++    },
++  ],
++};
++
++describe("analyze2 core", () => {
++  it("accepts a valid term", () =>
++    expect(TermSchema.safeParse(validTerm).success).toBe(true));
++  it("rejects a term with bad level", () =>
++    expect(
++      TermSchema.safeParse({ ...validTerm, level: "達人" }).success,
++    ).toBe(false));
++  it("accepts valid impacts", () =>
++    expect(ImpactsSchema.safeParse(validImpacts).success).toBe(true));
++  it("rejects impacts with unknown viewpoint", () =>
++    expect(
++      ImpactsSchema.safeParse({
++        impacts: [{ viewpoint: "宇宙", content: "x" }],
++      }).success,
++    ).toBe(false));
++  it("accepts a valid outlook", () =>
++    expect(OutlookSchema.safeParse(validOutlook).success).toBe(true));
++  it("rejects an outlook without predictions", () =>
++    expect(OutlookSchema.safeParse({ facts: ["a"] }).success).toBe(false));
++  it("accepts a valid quiz", () =>
++    expect(QuizSchema.safeParse(validQuiz).success).toBe(true));
++  it("rejects an empty quiz", () =>
++    expect(QuizSchema.safeParse({}).success).toBe(false));
++  it("rejects a quiz missing a question type", () =>
++    expect(
++      QuizSchema.safeParse({ questions: [validQuiz.questions[0]] }).success,
++    ).toBe(false));
++});

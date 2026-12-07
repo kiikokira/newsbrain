@@ -6,6 +6,7 @@
  */
 
 import { lookup as dnsLookup } from "node:dns/promises";
+import { isIP } from "node:net";
 
 export type SsrfCode = "INVALID_URL" | "SSRF_BLOCKED" | "DNS_FAILED";
 
@@ -82,9 +83,67 @@ function stripBrackets(host: string): string {
   return host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
 }
 
-function isIpLiteral(host: string): boolean {
+/** 数値パートを10進/16進(0x)/8進(先行0)として読む。不正ならnull。 */
+function parseNumericPart(part: string): number | null {
+  if (/^0[xX][0-9a-fA-F]+$/.test(part)) {
+    const v = Number.parseInt(part.slice(2), 16);
+    return Number.isSafeInteger(v) ? v : null;
+  }
+  if (/^0[0-7]*$/.test(part) && part.length > 1) {
+    // 先行0は8進（inet_aton準拠）。8/9を含む場合は10進としても読めないため不正扱い。
+    const v = Number.parseInt(part, 8);
+    return Number.isSafeInteger(v) ? v : null;
+  }
+  if (/^[0-9]+$/.test(part)) {
+    // 先行0＋8/9混じり（例: "09"）はホスト名扱いにせず弾くためnull。
+    if (part.length > 1 && part.startsWith("0")) return null;
+    const v = Number.parseInt(part, 10);
+    return Number.isSafeInteger(v) ? v : null;
+  }
+  return null;
+}
+
+/**
+ * inet_aton風の数値IPv4リテラル（1〜4パート、10進/16進/8進混在可）を
+ * 正規のドット10進4オクテットに直す。該当しなければnull。
+ * 例: "2130706433"→"127.0.0.1"、"0x7f.0.0.1"→"127.0.0.1"、
+ * "0177.0.0.1"→"127.0.0.1"。
+ */
+export function parseNumericIPv4(host: string): string | null {
+  const h = host.trim().replace(/\.+$/, "");
+  if (h === "" || /[^0-9a-fA-FxX.]/.test(h)) return null;
+  const parts = h.split(".");
+  if (parts.length < 1 || parts.length > 4 || parts.some((p) => p === "")) {
+    return null;
+  }
+  const nums: number[] = [];
+  for (const p of parts) {
+    const v = parseNumericPart(p);
+    if (v === null || v < 0) return null;
+    nums.push(v);
+  }
+  let n: number;
+  if (nums.length === 1) {
+    if (nums[0] > 0xffffffff) return null;
+    n = nums[0];
+  } else if (nums.length === 2) {
+    if (nums[0] > 0xff || nums[1] > 0xffffff) return null;
+    n = nums[0] * 0x1000000 + nums[1];
+  } else if (nums.length === 3) {
+    if (nums[0] > 0xff || nums[1] > 0xff || nums[2] > 0xffff) return null;
+    n = nums[0] * 0x1000000 + nums[1] * 0x10000 + nums[2];
+  } else {
+    if (nums.some((v) => v > 0xff)) return null;
+    n = ((nums[0] * 256 + nums[1]) * 256 + nums[2]) * 256 + nums[3];
+  }
+  return [24, 16, 8, 0].map((s) => String((n >>> s) & 0xff)).join(".");
+}
+
+/** 正規IPリテラル（node:net.isIP）または数値IPv4リテラルなら正規形を返す。 */
+function canonicalIpLiteral(host: string): string | null {
   const h = stripBrackets(host);
-  return h.includes(":") || /^\d+\.\d+\.\d+\.\d+$/.test(h);
+  if (isIP(h) !== 0) return h;
+  return parseNumericIPv4(h);
 }
 
 /**
@@ -104,7 +163,8 @@ export function isAllowedUrl(url: string): boolean {
   if (host === "" || host === "localhost" || host.endsWith(".localhost")) {
     return false;
   }
-  if (isIpLiteral(host) && isPrivateIp(host)) return false;
+  const literal = canonicalIpLiteral(host);
+  if (literal !== null && isPrivateIp(literal)) return false;
   return true;
 }
 

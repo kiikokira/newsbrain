@@ -1,0 +1,1406 @@
+diff --git a/app/api/analyze/ask/route.ts b/app/api/analyze/ask/route.ts
+new file mode 100644
+index 0000000..eab86c7
+--- /dev/null
++++ b/app/api/analyze/ask/route.ts
+@@ -0,0 +1,187 @@
++/**
++ * サーバー専用: 保存記事を根拠にした質問応答。
++ * クライアントが retrieve() で選んだ最大5件の要約だけを受け取り、
++ * Ollamaに答えさせる。外部検索は行わず、根拠不足は追加案内にする。
++ * AI不通時は指定文言のみで偽結果なし。
++ */
++import { NextResponse } from "next/server";
++import { z } from "zod";
++import { getEnv } from "../../../../lib/env";
++import {
++  assertLocalOllamaUrl,
++  chatOllama,
++  OllamaChatError,
++  resolveBaseUrl,
++} from "../../../../lib/ollama-server";
++import {
++  ASK_PROMPT_VERSION,
++  STAGE_RETRY_SUFFIX,
++  buildAskMessages,
++} from "../../../../lib/prompts";
++
++export const OLLAMA_DOWN_MESSAGE =
++  "Ollamaに接続できません。Ollamaを起動してから、もう一度お試しください。";
++export const NO_MODEL_MESSAGE =
++  "AIモデルが見つかりません。Ollamaにモデルをインストールしてください。";
++export const UNKNOWN_MESSAGE = "確認できない";
++export const NO_DOCS_MESSAGE =
++  "関連する保存記事が見つかりませんでした。分析画面で記事を取り込み、保存してからもう一度お試しください。";
++
++const OLLAMA_TIMEOUT_MS = 120_000;
++const NUM_PREDICT = 1024;
++const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
++
++const DocSchema = z.object({
++  id: z.string().min(1).max(200),
++  title: z.string().max(500).default(""),
++  summary: z.string().max(2000).default(""),
++});
++
++const AskSchema = z.object({
++  answer: z.string().trim().min(1).max(3000),
++});
++
++type AskDoc = z.infer<typeof DocSchema>;
++
++interface AskCacheEntry {
++  value: { answer: string; usedIds: string[] };
++  expiresAt: number;
++}
++
++const askCache = new Map<string, AskCacheEntry>();
++
++function hashText(text: string): string {
++  let h1 = 0x811c9dc5;
++  for (let i = 0; i < text.length; i += 1) {
++    h1 ^= text.charCodeAt(i);
++    h1 = Math.imul(h1, 0x01000193);
++  }
++  return (h1 >>> 0).toString(16);
++}
++
++function cacheKeyFor(q: string, docs: AskDoc[], model: string): string {
++  return `${ASK_PROMPT_VERSION}:${model}:${hashText(`${q}\n---\n${docs.map((d) => d.id).join(",")}`)}`;
++}
++
++function cacheGetAsk(key: string): AskCacheEntry["value"] | null {
++  const entry = askCache.get(key);
++  if (!entry) return null;
++  if (entry.expiresAt < Date.now()) {
++    askCache.delete(key);
++    return null;
++  }
++  return entry.value;
++}
++
++function cacheSetAsk(key: string, value: AskCacheEntry["value"]): void {
++  if (askCache.size > 200) askCache.clear();
++  askCache.set(key, { value, expiresAt: Date.now() + CACHE_TTL_MS });
++}
++
++function extractJson(text: string): unknown {
++  const raw = text.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
++  const start = raw.indexOf("{");
++  const end = raw.lastIndexOf("}");
++  if (start < 0 || end <= start) throw new Error("JSONとして読めませんでした");
++  return JSON.parse(raw.slice(start, end + 1));
++}
++
++function extractContent(data: unknown): string {
++  const content = (data as { message?: { content?: unknown } } | null)?.message
++    ?.content;
++  if (typeof content !== "string" || content.trim() === "") {
++    throw new Error("JSONとして読めませんでした");
++  }
++  return content;
++}
++
++function buildContext(docs: AskDoc[]): string {
++  return docs
++    .map(
++      (d, i) =>
++        `【記事${i + 1} id=${d.id}】${d.title}\n${d.summary || "（要約なし）"}`,
++    )
++    .join("\n\n")
++    .slice(0, 6000);
++}
++
++export async function POST(request: Request) {
++  let body: { q?: unknown; docs?: unknown; model?: unknown; baseUrl?: unknown };
++  try {
++    body = (await request.json()) as typeof body;
++  } catch {
++    return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 400 });
++  }
++  if (typeof body.q !== "string" || body.q.trim() === "") {
++    return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 400 });
++  }
++  const q = body.q.trim().slice(0, 1000);
++
++  const rawDocs = Array.isArray(body.docs) ? body.docs : [];
++  const docs: AskDoc[] = [];
++  for (const raw of rawDocs.slice(0, 5)) {
++    const parsed = DocSchema.safeParse(raw);
++    if (parsed.success) docs.push(parsed.data);
++  }
++
++  // 根拠なしでは偽装しない。外部検索のふりもしない。
++  if (docs.length === 0) {
++    return NextResponse.json({ answer: NO_DOCS_MESSAGE, usedIds: [] });
++  }
++
++  const env = getEnv();
++  const model =
++    typeof body.model === "string" && body.model.trim() !== ""
++      ? body.model.trim()
++      : env.ollamaModel;
++  const base = resolveBaseUrl(
++    typeof body.baseUrl === "string" ? body.baseUrl : undefined,
++  );
++  try {
++    assertLocalOllamaUrl(base);
++  } catch {
++    return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 400 });
++  }
++
++  const usedIds = docs.map((d) => d.id);
++  const key = cacheKeyFor(q, docs, model);
++  const cached = cacheGetAsk(key);
++  if (cached) return NextResponse.json({ ...cached, fromCache: true });
++
++  const context = buildContext(docs);
++  const messages = buildAskMessages(q, context);
++
++  async function chatOnce(extra: { role: string; content: string }[]): Promise<string> {
++    const data = await chatOllama({
++      baseUrl: base,
++      model,
++      messages: [...messages, ...extra],
++      format: "json",
++      options: { num_ctx: env.contextLen, num_predict: NUM_PREDICT },
++      timeoutMs: OLLAMA_TIMEOUT_MS,
++      signal: request.signal,
++    });
++    return AskSchema.parse(extractJson(extractContent(data))).answer;
++  }
++
++  try {
++    let answer: string;
++    try {
++      answer = await chatOnce([]);
++    } catch {
++      answer = await chatOnce([
++        { role: "user", content: STAGE_RETRY_SUFFIX },
++      ]);
++    }
++    const value = { answer: answer.slice(0, 2000), usedIds };
++    cacheSetAsk(key, value);
++    return NextResponse.json({ ...value, fromCache: false });
++  } catch (e) {
++    if (e instanceof OllamaChatError) {
++      const message =
++        e.code === "NO_MODEL" ? NO_MODEL_MESSAGE : OLLAMA_DOWN_MESSAGE;
++      return NextResponse.json({ message }, { status: 502 });
++    }
++    return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 502 });
++  }
++}
+diff --git a/app/api/analyze/coach/route.ts b/app/api/analyze/coach/route.ts
+new file mode 100644
+index 0000000..c471f1f
+--- /dev/null
++++ b/app/api/analyze/coach/route.ts
+@@ -0,0 +1,283 @@
++/**
++ * サーバー専用: 学習状況に基づくコーチ助言（最大3件）。
++ * クライアントが集計した学習状況と最大5件の保存記事要約だけを受け取り、
++ * Ollamaに助言させる。AI不通時は実績値から作る誠実な誘導文に
++ * フォールバックし（記事内容の捏造なし）、偽結果は返さない。
++ */
++import { NextResponse } from "next/server";
++import { z } from "zod";
++import { getEnv } from "../../../../lib/env";
++import {
++  assertLocalOllamaUrl,
++  chatOllama,
++  OllamaChatError,
++  resolveBaseUrl,
++} from "../../../../lib/ollama-server";
++import {
++  COACH_PROMPT_VERSION,
++  STAGE_RETRY_SUFFIX,
++  buildCoachMessages,
++} from "../../../../lib/prompts";
++
++export const OLLAMA_DOWN_MESSAGE =
++  "Ollamaに接続できません。Ollamaを起動してから、もう一度お試しください。";
++export const NO_MODEL_MESSAGE =
++  "AIモデルが見つかりません。Ollamaにモデルをインストールしてください。";
++export const UNKNOWN_MESSAGE = "確認できない";
++
++const OLLAMA_TIMEOUT_MS = 120_000;
++const NUM_PREDICT = 512;
++const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
++
++const CoachDocSchema = z.object({
++  id: z.string().min(1).max(200),
++  title: z.string().max(500).default(""),
++  summary: z.string().max(2000).default(""),
++});
++
++const CoachStatsSchema = z.object({
++  total: z.number().int().min(0).max(100000).default(0),
++  due: z.number().int().min(0).max(100000).default(0),
++  accuracy: z.number().min(0).max(100).nullable().default(null),
++  weak: z
++    .array(z.object({ title: z.string().max(500), rate: z.number() }))
++    .max(5)
++    .default([]),
++});
++
++const CoachSchema = z.object({
++  suggestions: z.array(z.string().trim().min(1).max(500)).min(1).max(3),
++});
++
++type CoachDoc = z.infer<typeof CoachDocSchema>;
++type CoachStats = z.infer<typeof CoachStatsSchema>;
++
++interface CoachCacheEntry {
++  value: { suggestions: string[] };
++  expiresAt: number;
++}
++
++const coachCache = new Map<string, CoachCacheEntry>();
++
++function hashText(text: string): string {
++  let h1 = 0x811c9dc5;
++  for (let i = 0; i < text.length; i += 1) {
++    h1 ^= text.charCodeAt(i);
++    h1 = Math.imul(h1, 0x01000193);
++  }
++  return (h1 >>> 0).toString(16);
++}
++
++function cacheKeyFor(stats: CoachStats, docs: CoachDoc[], model: string): string {
++  return `${COACH_PROMPT_VERSION}:${model}:${hashText(
++    `${stats.total}/${stats.due}/${stats.accuracy}\n---\n${docs.map((d) => d.id).join(",")}`,
++  )}`;
++}
++
++function cacheGetCoach(key: string): CoachCacheEntry["value"] | null {
++  const entry = coachCache.get(key);
++  if (!entry) return null;
++  if (entry.expiresAt < Date.now()) {
++    coachCache.delete(key);
++    return null;
++  }
++  return entry.value;
++}
++
++function cacheSetCoach(key: string, value: CoachCacheEntry["value"]): void {
++  if (coachCache.size > 200) coachCache.clear();
++  coachCache.set(key, { value, expiresAt: Date.now() + CACHE_TTL_MS });
++}
++
++function extractJson(text: string): unknown {
++  const raw = text.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
++  const start = raw.indexOf("{");
++  const end = raw.lastIndexOf("}");
++  if (start < 0 || end <= start) throw new Error("JSONとして読めませんでした");
++  return JSON.parse(raw.slice(start, end + 1));
++}
++
++function extractContent(data: unknown): string {
++  const content = (data as { message?: { content?: unknown } } | null)?.message
++    ?.content;
++  if (typeof content !== "string" || content.trim() === "") {
++    throw new Error("JSONとして読めませんでした");
++  }
++  return content;
++}
++
++/**
++ * AI不通時の誠実なフォールバック。実績値からの誘導文だけで構成し、
++ * 記事内容の捏造や外部情報のふりはしない。常に1〜3件。
++ */
++export function fallbackSuggestions(
++  stats: CoachStats,
++  recentTitles: string[] = [],
++): string[] {
++  const out: string[] = [];
++  if (stats.total === 0) {
++    out.push(
++      "まずは分析画面で気になるニュースを1件取り込み、要約と要点を読んでみましょう。",
++    );
++    out.push(
++      "保存した記事から理解度問題を作り、復習画面で解くと記憶に定着します。",
++    );
++    return out;
++  }
++  if (stats.due > 0) {
++    out.push(
++      `復習のタイミングのカードが${stats.due}件あります。復習画面で今日の分を解きましょう。`,
++    );
++  }
++  if (stats.accuracy !== null && stats.accuracy < 70) {
++    out.push(
++      `最近の正答率は${Math.round(stats.accuracy)}%です。間違えた問題の記事要約を読み返してから再挑戦しましょう。`,
++    );
++  }
++  const weak = stats.weak[0];
++  if (weak) {
++    out.push(
++      `「${weak.title.slice(0, 60)}」の正答率が低めです。関連記事をマップでたどって背景を固めましょう。`,
++    );
++  }
++  const recent = recentTitles.find((t) => t.trim() !== "");
++  if (out.length < 3 && recent) {
++    out.push(
++      `最新の「${recent.slice(0, 60)}」から今日の1問を復習画面で解いてみましょう。`,
++    );
++  }
++  if (out.length === 0) {
++    out.push(
++      "学習は順調です。今日の新着記事を1件分析して知識マップを広げましょう。",
++    );
++  }
++  return out.slice(0, 3);
++}
++
++function buildStatsText(stats: CoachStats, docs: CoachDoc[]): string {
++  const lines = [
++    `保存記事数: ${stats.total}件`,
++    `未復習カード: ${stats.due}件`,
++    `正答率: ${stats.accuracy === null ? "記録なし" : `${Math.round(stats.accuracy)}%`}`,
++  ];
++  if (stats.weak.length > 0) {
++    lines.push(
++      `苦手: ${stats.weak.map((w) => `${w.title.slice(0, 40)}(${Math.round(w.rate)}%)`).join("、")}`,
++    );
++  }
++  return lines.join("\n");
++}
++
++function buildContext(docs: CoachDoc[]): string {
++  if (docs.length === 0) return "（保存記事なし）";
++  return docs
++    .map(
++      (d, i) =>
++        `【記事${i + 1} id=${d.id}】${d.title}\n${d.summary || "（要約なし）"}`,
++    )
++    .join("\n\n")
++    .slice(0, 4000);
++}
++
++export async function POST(request: Request) {
++  let body: {
++    stats?: unknown;
++    docs?: unknown;
++    recentTitles?: unknown;
++    model?: unknown;
++    baseUrl?: unknown;
++  };
++  try {
++    body = (await request.json()) as typeof body;
++  } catch {
++    body = {};
++  }
++
++  const statsParsed = CoachStatsSchema.safeParse(body.stats ?? {});
++  const stats: CoachStats = statsParsed.success
++    ? statsParsed.data
++    : { total: 0, due: 0, accuracy: null, weak: [] };
++
++  const rawDocs = Array.isArray(body.docs) ? body.docs : [];
++  const docs: CoachDoc[] = [];
++  for (const raw of rawDocs.slice(0, 5)) {
++    const parsed = CoachDocSchema.safeParse(raw);
++    if (parsed.success) docs.push(parsed.data);
++  }
++  const recentTitles = Array.isArray(body.recentTitles)
++    ? (body.recentTitles as unknown[])
++        .filter((t): t is string => typeof t === "string")
++        .slice(0, 5)
++    : docs.map((d) => d.title);
++
++  const env = getEnv();
++  const model =
++    typeof body.model === "string" && body.model.trim() !== ""
++      ? body.model.trim()
++      : env.ollamaModel;
++  const base = resolveBaseUrl(
++    typeof body.baseUrl === "string" ? body.baseUrl : undefined,
++  );
++  try {
++    assertLocalOllamaUrl(base);
++  } catch {
++    return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 400 });
++  }
++
++  const key = cacheKeyFor(stats, docs, model);
++  const cached = cacheGetCoach(key);
++  if (cached)
++    return NextResponse.json({ ...cached, fallback: false, fromCache: true });
++
++  const messages = buildCoachMessages(
++    buildStatsText(stats, docs),
++    buildContext(docs),
++  );
++
++  async function chatOnce(
++    extra: { role: string; content: string }[],
++  ): Promise<string[]> {
++    const data = await chatOllama({
++      baseUrl: base,
++      model,
++      messages: [...messages, ...extra],
++      format: "json",
++      options: { num_ctx: env.contextLen, num_predict: NUM_PREDICT },
++      timeoutMs: OLLAMA_TIMEOUT_MS,
++      signal: request.signal,
++    });
++    const parsed = CoachSchema.parse(extractJson(extractContent(data)));
++    return parsed.suggestions.map((s) => s.slice(0, 300));
++  }
++
++  try {
++    let suggestions: string[];
++    try {
++      suggestions = await chatOnce([]);
++    } catch {
++      suggestions = await chatOnce([
++        { role: "user", content: STAGE_RETRY_SUFFIX },
++      ]);
++    }
++    const value = { suggestions };
++    cacheSetCoach(key, value);
++    return NextResponse.json({ ...value, fallback: false, fromCache: false });
++  } catch (e) {
++    if (e instanceof OllamaChatError) {
++      // AI不通でも実績値ベースの誘導は返せる（捏造なし）。
++      // モデル未導入・停止の区別は呼び出し側で付けられるよう message を添える。
++      const message =
++        e.code === "NO_MODEL" ? NO_MODEL_MESSAGE : OLLAMA_DOWN_MESSAGE;
++      return NextResponse.json({
++        suggestions: fallbackSuggestions(stats, recentTitles),
++        fallback: true,
++        message,
++      });
++    }
++    return NextResponse.json({
++      suggestions: fallbackSuggestions(stats, recentTitles),
++      fallback: true,
++      message: UNKNOWN_MESSAGE,
++    });
++  }
++}
+diff --git a/app/ask/page.tsx b/app/ask/page.tsx
+index 5e3116f..4c38de8 100644
+--- a/app/ask/page.tsx
++++ b/app/ask/page.tsx
+@@ -1,10 +1,186 @@
++"use client";
++
++import { useEffect, useState } from "react";
++import Link from "next/link";
++import { db } from "../../lib/db";
++import { retrieve } from "../../lib/retrieve";
++import type { Article } from "../../lib/validate";
++
++interface AskResult {
++  answer: string;
++  usedIds: string[];
++}
++
++function formatDate(iso: string): string {
++  try {
++    return new Date(iso).toLocaleString("ja-JP");
++  } catch {
++    return iso;
++  }
++}
++
+ export default function AskPage() {
++  const [articles, setArticles] = useState<Article[]>([]);
++  const [q, setQ] = useState("");
++  const [result, setResult] = useState<AskResult | null>(null);
++  const [asking, setAsking] = useState(false);
++  const [notice, setNotice] = useState<string | null>(null);
++  const [loaded, setLoaded] = useState(false);
++
++  useEffect(() => {
++    let cancelled = false;
++    db.articles
++      .toArray()
++      .then((all) => {
++        if (!cancelled) {
++          setArticles(all);
++          setLoaded(true);
++        }
++      })
++      .catch(() => {
++        if (!cancelled) {
++          setNotice("保存記事を読み込めませんでした。");
++          setLoaded(true);
++        }
++      });
++    return () => {
++      cancelled = true;
++    };
++  }, []);
++
++  async function handleAsk() {
++    const question = q.trim();
++    if (question === "" || asking) {
++      if (question === "") setNotice("質問を入力してください。");
++      return;
++    }
++    setAsking(true);
++    setNotice(null);
++    setResult(null);
++    try {
++      // 根拠は保存記事の要約だけ（最大5件）。外部検索は使わない。
++      const grounded = retrieve(articles, question, 5);
++      const docs = grounded.map((a) => ({
++        id: a.id,
++        title: a.title,
++        summary: (a.summary ?? a.excerpt[0] ?? "").slice(0, 800),
++      }));
++      if (grounded.length === 0 && articles.length > 0) {
++        setNotice(
++          "関連する保存記事が見つからなかったため、保存記事なしで問い合わせます。言葉を変えるか、分析画面で記事を追加してください。",
++        );
++      }
++      const res = await fetch("/api/analyze/ask", {
++        method: "POST",
++        headers: { "Content-Type": "application/json" },
++        body: JSON.stringify({ q: question, docs }),
++      });
++      const data: unknown = await res.json().catch(() => null);
++      if (!res.ok) {
++        const message =
++          typeof data === "object" && data !== null && "message" in data
++            ? String((data as { message: unknown }).message)
++            : "確認できない";
++        setNotice(message);
++        return;
++      }
++      const answer =
++        typeof data === "object" && data !== null && "answer" in data
++          ? String((data as { answer: unknown }).answer)
++          : "";
++      const usedIds =
++        typeof data === "object" && data !== null && "usedIds" in data
++          ? ((data as { usedIds: unknown }).usedIds as string[])
++          : [];
++      if (answer.trim() === "") {
++        setNotice("確認できない");
++        return;
++      }
++      setResult({
++        answer,
++        usedIds: Array.isArray(usedIds)
++          ? usedIds.filter((id) => typeof id === "string").slice(0, 5)
++          : [],
++      });
++    } catch {
++      setNotice("質問できませんでした。もう一度お試しください。");
++    } finally {
++      setAsking(false);
++    }
++  }
++
++  const usedArticles = (result?.usedIds ?? [])
++    .map((id) => articles.find((a) => a.id === id))
++    .filter((a): a is Article => a !== undefined);
++
+   return (
+     <section className="flex flex-col gap-4">
+       <h1 className="text-2xl font-bold">質問</h1>
+-      <p className="text-slate-600 dark:text-slate-300">
+-        記事についての質問にAIが答えます。質問フォームは今後のタスクで追加します。
++      <p className="text-sm text-slate-600 dark:text-slate-300">
++        保存した記事の要約だけを根拠にAIが答えます（最大5件）。外部検索は行いません。
+       </p>
++
++      {loaded && articles.length === 0 && (
++        <p className="rounded-lg border border-slate-200 p-3 text-sm dark:border-slate-700">
++          まだ保存された記事がありません。
++          <Link href="/analyze" className="underline">
++            分析
++          </Link>
++          画面で記事を取り込み、保存してから質問してください。
++        </p>
++      )}
++
++      <label className="flex flex-col gap-1 text-sm">
++        <span className="font-medium">質問</span>
++        <textarea
++          value={q}
++          onChange={(e) => setQ(e.target.value)}
++          rows={3}
++          placeholder="例: 半導体工場の追加投資の背景は？"
++          aria-label="質問文"
++          className="rounded-lg border border-slate-300 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-900"
++        />
++      </label>
++      <div>
++        <button
++          type="button"
++          onClick={() => void handleAsk()}
++          disabled={asking}
++          className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900"
++        >
++          {asking ? "回答中…" : "質問する"}
++        </button>
++      </div>
++
++      {notice && (
++        <p role="status" className="text-sm">
++          {notice}
++        </p>
++      )}
++
++      {result && (
++        <div className="rounded-lg border border-slate-200 p-4 dark:border-slate-700">
++          <h2 className="font-bold">回答</h2>
++          <p className="mt-2 whitespace-pre-wrap text-sm">{result.answer}</p>
++          {usedArticles.length > 0 && (
++            <div className="mt-3">
++              <h3 className="text-sm font-medium">
++                利用した記事（{usedArticles.length}件）
++              </h3>
++              <ul className="mt-1 flex flex-col gap-1 text-sm text-slate-600 dark:text-slate-300">
++                {usedArticles.map((a) => (
++                  <li key={a.id}>
++                    {a.title}
++                    <span className="ml-2 text-xs text-slate-500 dark:text-slate-400">
++                      {a.category}・{formatDate(a.savedAt)}
++                    </span>
++                  </li>
++                ))}
++              </ul>
++            </div>
++          )}
++        </div>
++      )}
+     </section>
+   );
+ }
+diff --git a/app/coach/page.tsx b/app/coach/page.tsx
+index 46dd38a..85dce8f 100644
+--- a/app/coach/page.tsx
++++ b/app/coach/page.tsx
+@@ -1,10 +1,187 @@
++"use client";
++
++import { useCallback, useEffect, useState } from "react";
++import Link from "next/link";
++import { db } from "../../lib/db";
++
++interface CoachStats {
++  total: number;
++  due: number;
++  accuracy: number | null;
++  weak: { title: string; rate: number }[];
++}
++
++interface CoachResult {
++  suggestions: string[];
++  fallback: boolean;
++}
++
++function buildStats(
++  total: number,
++  due: number,
++  accuracy: number | null,
++  weak: CoachStats["weak"],
++): CoachStats {
++  return { total, due, accuracy, weak };
++}
++
+ export default function CoachPage() {
++  const [result, setResult] = useState<CoachResult | null>(null);
++  const [loading, setLoading] = useState(true);
++  const [notice, setNotice] = useState<string | null>(null);
++
++  const refresh = useCallback(async () => {
++    setLoading(true);
++    setNotice(null);
++    try {
++      const [articles, quizzes, attempts, events] = await Promise.all([
++        db.articles.toArray(),
++        db.quizzes.toArray(),
++        db.attempts.orderBy("at").toArray(),
++        db.learnEvents.toArray(),
++      ]);
++
++      const now = Date.now();
++      const eventByQuizId = new Map(events.map((e) => {
++        const quizId = e.id.startsWith("learn-")
++          ? e.id.slice("learn-".length)
++          : e.articleId;
++        return [quizId, e];
++      }));
++      let due = 0;
++      for (const quiz of quizzes) {
++        const ev = eventByQuizId.get(quiz.id);
++        const attempted = attempts.some((a) => a.quizId === quiz.id);
++        if (!ev || new Date(ev.dueAt).getTime() <= now || !attempted) due += 1;
++      }
++      const correct = attempts.filter((a) => a.correct).length;
++      const accuracy =
++        attempts.length === 0
++          ? null
++          : Math.round((correct / attempts.length) * 100);
++
++      const byArticle = new Map<string, { total: number; correct: number }>();
++      for (const a of attempts) {
++        const entry = byArticle.get(a.articleId) ?? { total: 0, correct: 0 };
++        entry.total += 1;
++        if (a.correct) entry.correct += 1;
++        byArticle.set(a.articleId, entry);
++      }
++      const titleById = new Map(articles.map((a) => [a.id, a.title] as const));
++      const weak = [...byArticle.entries()]
++        .map(([articleId, v]) => ({
++          title: titleById.get(articleId) ?? articleId,
++          rate: Math.round((v.correct / v.total) * 100),
++        }))
++        .sort((a, b) => a.rate - b.rate)
++        .slice(0, 3);
++
++      const stats = buildStats(articles.length, due, accuracy, weak);
++      const docs = [...articles]
++        .sort((a, b) => (a.savedAt < b.savedAt ? 1 : -1))
++        .slice(0, 5)
++        .map((a) => ({
++          id: a.id,
++          title: a.title,
++          summary: (a.summary ?? a.excerpt[0] ?? "").slice(0, 800),
++        }));
++
++      const res = await fetch("/api/analyze/coach", {
++        method: "POST",
++        headers: { "Content-Type": "application/json" },
++        body: JSON.stringify({ stats, docs }),
++      });
++      const data: unknown = await res.json().catch(() => null);
++      if (!res.ok) {
++        const message =
++          typeof data === "object" && data !== null && "message" in data
++            ? String((data as { message: unknown }).message)
++            : "確認できない";
++        throw new Error(message);
++      }
++      const suggestions =
++        typeof data === "object" && data !== null && "suggestions" in data
++          ? ((data as { suggestions: unknown }).suggestions as unknown)
++          : [];
++      if (!Array.isArray(suggestions) || suggestions.length === 0) {
++        throw new Error("確認できない");
++      }
++      setResult({
++        suggestions: suggestions
++          .filter((s): s is string => typeof s === "string")
++          .map((s) => s.slice(0, 300))
++          .slice(0, 3),
++        fallback:
++          typeof data === "object" &&
++          data !== null &&
++          "fallback" in data &&
++          (data as { fallback: unknown }).fallback === true,
++      });
++    } catch (e) {
++      setNotice(
++        e instanceof Error ? e.message : "助言を取得できませんでした。",
++      );
++    } finally {
++      setLoading(false);
++    }
++  }, []);
++
++  useEffect(() => {
++    void refresh();
++  }, [refresh]);
++
+   return (
+     <section className="flex flex-col gap-4">
+       <h1 className="text-2xl font-bold">コーチ</h1>
+-      <p className="text-slate-600 dark:text-slate-300">
+-        あなたの学習に合わせた助言をここに表示します。コーチ機能は今後のタスクで追加します。
++      <p className="text-sm text-slate-600 dark:text-slate-300">
++        保存記事と学習記録だけをもとに、次の学習の進め方を最大3件で提案します。
+       </p>
++
++      {loading && <p className="text-sm">読み込み中…</p>}
++      {notice && (
++        <p role="status" className="text-sm">
++          {notice}
++        </p>
++      )}
++
++      {!loading && result && (
++        <div className="rounded-lg border border-slate-200 p-4 dark:border-slate-700">
++          <h2 className="font-bold">
++            今日の提案
++            {result.fallback && (
++              <span className="ml-2 text-xs font-normal text-slate-500 dark:text-slate-400">
++                （学習記録からの案内）
++              </span>
++            )}
++          </h2>
++          <ol className="mt-2 flex list-decimal flex-col gap-2 pl-5 text-sm">
++            {result.suggestions.map((s, i) => (
++              <li key={i}>{s}</li>
++            ))}
++          </ol>
++          <button
++            type="button"
++            onClick={() => void refresh()}
++            className="mt-3 rounded-lg border border-slate-300 px-3 py-2 text-sm dark:border-slate-700"
++          >
++            更新する
++          </button>
++        </div>
++      )}
++
++      {!loading && (
++        <p className="text-sm text-slate-600 dark:text-slate-300">
++          分析は
++          <Link href="/analyze" className="underline">
++            分析
++          </Link>
++          、問題演習は
++          <Link href="/review" className="underline">
++            復習
++          </Link>
++          画面から進められます。
++        </p>
++      )}
+     </section>
+   );
+ }
+diff --git a/app/page.tsx b/app/page.tsx
+index 8cc235a..0f4b475 100644
+--- a/app/page.tsx
++++ b/app/page.tsx
+@@ -1,13 +1,185 @@
++"use client";
++
++import { useEffect, useState } from "react";
++import Link from "next/link";
++import { db, type AttemptEntry } from "../lib/db";
++import { countByCategory, todayPicks } from "../lib/retrieve";
++import type { Article } from "../lib/validate";
++
++function formatDate(iso: string): string {
++  try {
++    return new Date(iso).toLocaleString("ja-JP");
++  } catch {
++    return iso;
++  }
++}
++
+ export default function HomePage() {
++  const [articles, setArticles] = useState<Article[]>([]);
++  const [due, setDue] = useState(0);
++  const [history, setHistory] = useState<AttemptEntry[]>([]);
++  const [loaded, setLoaded] = useState(false);
++  const [notice, setNotice] = useState<string | null>(null);
++
++  useEffect(() => {
++    let cancelled = false;
++    (async () => {
++      try {
++        const [arts, quizzes, attempts, events] = await Promise.all([
++          db.articles.toArray(),
++          db.quizzes.toArray(),
++          db.attempts.orderBy("at").toArray(),
++          db.learnEvents.toArray(),
++        ]);
++        if (cancelled) return;
++        setArticles(arts);
++        const now = Date.now();
++        const eventByQuizId = new Map(
++          events.map((e) => {
++            const quizId = e.id.startsWith("learn-")
++              ? e.id.slice("learn-".length)
++              : e.articleId;
++            return [quizId, e];
++          }),
++        );
++        let dueCount = 0;
++        for (const quiz of quizzes) {
++          const ev = eventByQuizId.get(quiz.id);
++          const attempted = attempts.some((a) => a.quizId === quiz.id);
++          if (!ev || new Date(ev.dueAt).getTime() <= now || !attempted) {
++            dueCount += 1;
++          }
++        }
++        setDue(dueCount);
++        setHistory([...attempts].reverse().slice(0, 5));
++        setLoaded(true);
++      } catch {
++        if (!cancelled) {
++          setNotice("ホームの情報を読み込めませんでした。");
++          setLoaded(true);
++        }
++      }
++    })();
++    return () => {
++      cancelled = true;
++    };
++  }, []);
++
++  const recent = [...articles]
++    .sort((a, b) => (a.savedAt < b.savedAt ? 1 : -1))
++    .slice(0, 5);
++  const picks = todayPicks(articles, 3);
++  const byCategory = countByCategory(articles);
++  const titleById = new Map(articles.map((a) => [a.id, a.title] as const));
++
+   return (
+     <section className="flex flex-col gap-4">
+       <h1 className="text-2xl font-bold">ホーム</h1>
+       <p className="text-slate-600 dark:text-slate-300">
+         NewsBrainへようこそ。ニュースを読み、理解を育てる学習アプリです。
+       </p>
++
++      {notice && (
++        <p role="status" className="text-sm">
++          {notice}
++        </p>
++      )}
++      {loaded && articles.length === 0 && (
++        <div className="rounded-lg border border-slate-200 p-4 text-sm dark:border-slate-700">
++          <p className="font-bold">はじめの一歩</p>
++          <p className="mt-1 text-slate-600 dark:text-slate-300">
++            まだ保存された記事がありません。
++            <Link href="/analyze" className="underline">
++              分析
++            </Link>
++            画面でニュース記事を取り込み、要約と要点を読んで保存しましょう。
++            保存すると復習・マップ・コーチ・質問が使えるようになります。
++          </p>
++        </div>
++      )}
++
++      {loaded && articles.length > 0 && (
++        <>
++          <div className="grid gap-2 rounded-lg border border-slate-200 p-3 text-sm dark:border-slate-700 sm:grid-cols-2">
++            <p>保存記事数: {articles.length}件</p>
++            <p>未復習カード: {due}件</p>
++          </div>
++
++          <div className="rounded-lg border border-slate-200 p-4 dark:border-slate-700">
++            <h2 className="font-bold">今日のおすすめ（最大3件）</h2>
++            {picks.length === 0 ? (
++              <p className="mt-1 text-sm text-slate-600 dark:text-slate-300">
++                おすすめできる記事がありません。
++              </p>
++            ) : (
++              <ul className="mt-2 flex flex-col gap-1 text-sm">
++                {picks.map((a) => (
++                  <li key={a.id}>
++                    {a.title}
++                    <span className="ml-2 text-xs text-slate-500 dark:text-slate-400">
++                      {a.category}・{formatDate(a.savedAt)}
++                    </span>
++                  </li>
++                ))}
++              </ul>
++            )}
++          </div>
++
++          <div className="rounded-lg border border-slate-200 p-4 dark:border-slate-700">
++            <h2 className="font-bold">最近の記事</h2>
++            <ul className="mt-2 flex flex-col gap-1 text-sm">
++              {recent.map((a) => (
++                <li key={a.id}>
++                  {a.title}
++                  <span className="ml-2 text-xs text-slate-500 dark:text-slate-400">
++                    {formatDate(a.savedAt)}
++                  </span>
++                </li>
++              ))}
++            </ul>
++          </div>
++
++          <div className="rounded-lg border border-slate-200 p-4 dark:border-slate-700">
++            <h2 className="font-bold">カテゴリ別</h2>
++            <ul className="mt-2 flex flex-col gap-1 text-sm">
++              {byCategory.map((c) => (
++                <li key={c.name}>
++                  {c.name}: {c.count}件
++                </li>
++              ))}
++            </ul>
++          </div>
++
++          <div className="rounded-lg border border-slate-200 p-4 dark:border-slate-700">
++            <h2 className="font-bold">学習履歴（直近5件）</h2>
++            {history.length === 0 ? (
++              <p className="mt-1 text-sm text-slate-600 dark:text-slate-300">
++                まだ解答履歴がありません。
++                <Link href="/review" className="underline">
++                  復習
++                </Link>
++                画面で問題を解いてみましょう。
++              </p>
++            ) : (
++              <ul className="mt-2 flex flex-col gap-1 text-sm">
++                {history.map((h) => (
++                  <li key={h.id}>
++                    {h.correct ? "正解" : "不正解"}（{h.score ?? "—"}点）・
++                    {titleById.get(h.articleId) ?? h.articleId}
++                    <span className="ml-2 text-xs text-slate-500 dark:text-slate-400">
++                      {formatDate(h.at)}
++                    </span>
++                  </li>
++                ))}
++              </ul>
++            )}
++          </div>
++        </>
++      )}
++
+       <p className="text-slate-600 dark:text-slate-300">
+         左のメニューから「分析」「ライブラリ」「マップ」「復習」「コーチ」「質問」を開けます。
+       </p>
+     </section>
+   );
+ }
+diff --git a/lib/prompts.ts b/lib/prompts.ts
+index 1fff7ee..87cf392 100644
+--- a/lib/prompts.ts
++++ b/lib/prompts.ts
+@@ -157,20 +157,66 @@ export function buildImpactsMessages(chunk: string): { role: string; content: st
+ export function buildQuizMessages(chunk: string): { role: string; content: string }[] {
+   return [
+     { role: "system", content: QUIZ_SYSTEM },
+     {
+       role: "user",
+       content: `【記事抜粋】\n${chunk}\n\n上記だけを根拠にスキーマ通りのJSONを出力してください。各型1問以上を含めてください。`,
+     },
+   ];
+ }
+ 
++export const ASK_PROMPT_VERSION = "ask-v1";
++export const COACH_PROMPT_VERSION = "coach-v1";
++
++export const ASK_SYSTEM = [
++  BASE_RULES,
++  '出力スキーマ: {"answer":string}',
++  "- answer: 提供された【保存記事】だけを根拠に質問に答える。保存記事にない事項は含めない。根拠が足りない場合は「確認できない」と書き、分析画面で記事を追加するよう案内する。",
++  "- 外部検索や閲覧はできない。外部情報を知っているように振る舞わない。",
++  "- answerは500字以内で、利用した記事IDを文末に「利用記事: id1, id2」の形で付記する。",
++].join("\n");
++
++export const COACH_SYSTEM = [
++  BASE_RULES,
++  '出力スキーマ: {"suggestions":[string,string?,string?]}',
++  "- suggestions: 提供された【学習状況】と【保存記事】だけを根拠にした助言を1〜3件。各件は100字以内で具体的に書く。",
++  "- 保存記事にない事実や外部情報を助言の根拠にしない。状況が足りない場合は分析・復習への誘導を優先する。",
++].join("\n");
++
++/** 質問応答用のmessages配列を作る（保存記事の要約だけを文脈にする）。 */
++export function buildAskMessages(
++  question: string,
++  context: string,
++): { role: string; content: string }[] {
++  return [
++    { role: "system", content: ASK_SYSTEM },
++    {
++      role: "user",
++      content: `【質問】\n${question}\n\n【保存記事】\n${context}\n\n上記だけを根拠にスキーマ通りのJSONを出力してください。`,
++    },
++  ];
++}
++
++/** コーチ助言用のmessages配列を作る（学習状況＋保存記事の要約だけを文脈にする）。 */
++export function buildCoachMessages(
++  stats: string,
++  context: string,
++): { role: string; content: string }[] {
++  return [
++    { role: "system", content: COACH_SYSTEM },
++    {
++      role: "user",
++      content: `【学習状況】\n${stats}\n\n【保存記事】\n${context}\n\n上記だけを根拠にスキーマ通りのJSONを出力してください。`,
++    },
++  ];
++}
++
+ export const GRADE_PROMPT_VERSION = "grade-v1";
+ 
+ export const GRADE_SYSTEM = [
+   BASE_RULES,
+   '出力スキーマ: {"score":0-100の整数,"reason":string}',
+   "- score: 利用者の解答を模範解答・採点基準に照らして0〜100の整数で採点する。趣旨が合えば言い換えは正解とする。事実誤り・根拠不足は減点する。",
+   "- reason: 採点理由を日本語で1〜2文、200字以内で書く。「【事実】/【背景】/【推測】」のいずれかで始める。",
+   "- 70点以上が合格の目安だが、合否は決めずscoreとreasonだけを出す。",
+ ].join("\n");
+ 
+diff --git a/lib/retrieve.ts b/lib/retrieve.ts
+new file mode 100644
+index 0000000..5f747a9
+--- /dev/null
++++ b/lib/retrieve.ts
+@@ -0,0 +1,152 @@
++/**
++ * 保存記事の grounded 検索（クライアント安全: 純粋関数と定数のみ）。
++ * キーワード一致・カテゴリ一致・新しさだけで順位付けし、
++ * Embedding や外部検索は使わない。回答の根拠は最大5件の記事IDに限る。
++ */
++import type { Article } from "./validate";
++
++/** retrieve の既定件数。 */
++export const RETRIEVE_DEFAULT_LIMIT = 5;
++/** 根拠として同梱できる最大件数。 */
++export const RETRIEVE_MAX_LIMIT = 5;
++/** 今日のおすすめの最大件数。 */
++export const TODAY_PICKS_MAX = 3;
++
++function normalizeText(value: unknown): string {
++  if (typeof value !== "string") return "";
++  return value.normalize("NFKC").toLowerCase().trim();
++}
++
++/**
++ * 質問文をキーワード列に分ける。空白・句読点区切りで切り出し、
++ * 重複除去して最大10件にする。空質問は空配列。
++ */
++export function tokenizeQuery(query: string): string[] {
++  const normalized = normalizeText(query);
++  if (normalized === "") return [];
++  const parts = normalized.split(/[\s、，。,．.・/／|｜;；:：!！?？「」『』（）()［\[\]【】]+/);
++  const seen = new Set<string>();
++  const tokens: string[] = [];
++  for (const part of parts) {
++    const token = part.trim();
++    if (token === "" || seen.has(token)) continue;
++    seen.add(token);
++    tokens.push(token);
++    if (tokens.length >= 10) break;
++  }
++  return tokens;
++}
++
++function excerptHay(article: Article): string {
++  return normalizeText((article.excerpt ?? []).join("\n"));
++}
++
++/**
++ * 記事の関連スコア。タイトル一致3点・要約一致2点・カテゴリ一致2点・
++ * 抜粋/メモ一致1点（各トークン毎）。新しさはスコアに含めず、
++ * 同点時の savedAt 降順で反映する。
++ */
++export function scoreArticle(article: Article, tokens: string[]): number {
++  if (tokens.length === 0) return 0;
++  const title = normalizeText(article.title);
++  const summary = normalizeText(article.summary ?? "");
++  const category = normalizeText(article.category);
++  const excerpt = excerptHay(article);
++  const memo = normalizeText(article.memo ?? "");
++  let score = 0;
++  for (const token of tokens) {
++    if (token === "") continue;
++    if (title.includes(token)) score += 3;
++    if (summary !== "" && summary.includes(token)) score += 2;
++    if (
++      category !== "" &&
++      (category.includes(token) || token.includes(category))
++    ) {
++      score += 2;
++    }
++    if (excerpt !== "" && excerpt.includes(token)) score += 1;
++    if (memo !== "" && memo.includes(token)) score += 1;
++  }
++  return score;
++}
++
++function compareNewest(a: Article, b: Article): number {
++  if (a.savedAt === b.savedAt) return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
++  return a.savedAt < b.savedAt ? 1 : -1;
++}
++
++function clampLimit(limit: number): number {
++  if (!Number.isFinite(limit)) return RETRIEVE_DEFAULT_LIMIT;
++  const floored = Math.floor(limit);
++  if (floored < 1) return 1;
++  if (floored > RETRIEVE_MAX_LIMIT) return RETRIEVE_MAX_LIMIT;
++  return floored;
++}
++
++/**
++ * 保存記事から質問に関連する最大5件を返す。関連度降順・同点は新着順。
++ * キーワードが空なら新着順、一致がなければ空配列。
++ */
++export function retrieve(
++  articles: Article[],
++  query: string,
++  limit: number = RETRIEVE_DEFAULT_LIMIT,
++): Article[] {
++  const list = Array.isArray(articles) ? [...articles] : [];
++  const max = clampLimit(limit);
++  const tokens = tokenizeQuery(query);
++  if (tokens.length === 0) {
++    list.sort(compareNewest);
++    return list.slice(0, max);
++  }
++  const scored = list
++    .map((article) => ({ article, score: scoreArticle(article, tokens) }))
++    .filter((entry) => entry.score > 0);
++  scored.sort((x, y) => {
++    if (y.score !== x.score) return y.score - x.score;
++    return compareNewest(x.article, y.article);
++  });
++  return scored.slice(0, max).map((entry) => entry.article);
++}
++
++/**
++ * 今日のおすすめ: 新着順に最大3件。ホームの提案欄で使う。
++ */
++export function todayPicks(
++  articles: Article[],
++  count: number = TODAY_PICKS_MAX,
++): Article[] {
++  const list = Array.isArray(articles) ? [...articles] : [];
++  const max = Number.isFinite(count)
++    ? Math.max(0, Math.min(Math.floor(count), TODAY_PICKS_MAX))
++    : TODAY_PICKS_MAX;
++  list.sort(compareNewest);
++  return list.slice(0, max);
++}
++
++/** カテゴリ別の件数。件数降順・同点は名前順。 */
++export function countByCategory(
++  articles: Article[],
++): { name: string; count: number }[] {
++  const counts = new Map<string, number>();
++  for (const article of Array.isArray(articles) ? articles : []) {
++    const name = (article.category ?? "").trim() || "その他";
++    counts.set(name, (counts.get(name) ?? 0) + 1);
++  }
++  return [...counts.entries()]
++    .map(([name, count]) => ({ name, count }))
++    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, "ja"));
++}
++
++/** サーバー prompt 用に最大5件の要約付き文脈を作る（全文は含めない）。 */
++export function toGroundedContext(
++  articles: Article[],
++): { id: string; title: string; summary: string }[] {
++  return (Array.isArray(articles) ? articles : [])
++    .slice(0, RETRIEVE_MAX_LIMIT)
++    .map((a) => ({
++      id: a.id,
++      title: a.title.slice(0, 200),
++      summary: (a.summary ?? (a.excerpt ?? [])[0] ?? "").slice(0, 800),
++    }));
++}
+diff --git a/tests/retrieve.test.ts b/tests/retrieve.test.ts
+new file mode 100644
+index 0000000..70e51a6
+--- /dev/null
++++ b/tests/retrieve.test.ts
+@@ -0,0 +1,112 @@
++import { describe, it, expect } from "vitest";
++import {
++  countByCategory,
++  retrieve,
++  todayPicks,
++  tokenizeQuery,
++} from "../lib/retrieve";
++import type { Article } from "../lib/validate";
++
++function makeArticle(overrides: Partial<Article> = {}): Article {
++  return {
++    id: "a1",
++    title: "タイトル",
++    savedAt: "2026-12-07T00:00:00.000Z",
++    updatedAt: "2026-12-07T00:00:00.000Z",
++    category: "その他",
++    excerpt: [],
++    fav: false,
++    memo: "",
++    ...overrides,
++  } as Article;
++}
++
++const LIB: Article[] = [
++  makeArticle({
++    id: "tech-1",
++    title: "半導体 GPU の新工場",
++    summary: "半導体の生産を拡大する。",
++    category: "AI・テクノロジー",
++    savedAt: "2026-12-01T00:00:00.000Z",
++  }),
++  makeArticle({
++    id: "econ-1",
++    title: "円安と株価の動向",
++    summary: "為替と市場の解説。",
++    category: "経済・金融",
++    savedAt: "2026-12-05T00:00:00.000Z",
++  }),
++  makeArticle({
++    id: "tech-2",
++    title: "半導体 工場の追加投資",
++    summary: "半導体への投資が続く。",
++    category: "AI・テクノロジー",
++    savedAt: "2026-12-07T00:00:00.000Z",
++  }),
++];
++
++describe("retrieve (keyword/category/recency, no embeddings)", () => {
++  it("tokenizes queries into keywords", () => {
++    expect(tokenizeQuery("  半導体 工場  ")).toEqual(["半導体", "工場"]);
++    expect(tokenizeQuery("半導体 半導体")).toEqual(["半導体"]);
++    expect(tokenizeQuery("   ")).toEqual([]);
++  });
++
++  it("returns empty for an empty library", () => {
++    expect(retrieve([], "半導体")).toEqual([]);
++  });
++
++  it("grounds answers in at most 5 article ids", () => {
++    const many = Array.from({ length: 8 }, (_, i) =>
++      makeArticle({
++        id: `m-${i}`,
++        title: `半導体ニュース ${i}`,
++        savedAt: `2026-12-0${(i % 7) + 1}T00:00:00.000Z`,
++      }),
++    );
++    const ids = retrieve(many, "半導体").map((a) => a.id);
++    expect(ids.length).toBeLessThanOrEqual(5);
++    expect(new Set(ids).size).toBe(ids.length);
++  });
++
++  it("respects an explicit limit", () => {
++    const many = Array.from({ length: 6 }, (_, i) =>
++      makeArticle({ id: `l-${i}`, title: `半導体ニュース ${i}` }),
++    );
++    expect(retrieve(many, "半導体", 2).map((a) => a.id)).toHaveLength(2);
++  });
++
++  it("ranks title keyword matches first", () => {
++    const ids = retrieve(LIB, "半導体").map((a) => a.id);
++    expect(ids).toContain("tech-1");
++    expect(ids).toContain("tech-2");
++    expect(ids).not.toContain("econ-1");
++  });
++
++  it("prefers newer articles on keyword ties", () => {
++    const ids = retrieve(LIB, "半導体").map((a) => a.id);
++    expect(ids[0]).toBe("tech-2");
++  });
++
++  it("boosts category matches", () => {
++    const ids = retrieve(LIB, "経済・金融").map((a) => a.id);
++    expect(ids[0]).toBe("econ-1");
++  });
++
++  it("returns empty when nothing matches", () => {
++    expect(retrieve(LIB, "宇宙エレベーター火星移住")).toEqual([]);
++  });
++
++  it("picks at most 3 newest articles for today", () => {
++    const picks = todayPicks(LIB, 3).map((a) => a.id);
++    expect(picks).toEqual(["tech-2", "econ-1", "tech-1"]);
++    expect(todayPicks(LIB, 10)).toHaveLength(3);
++  });
++
++  it("counts articles by category", () => {
++    expect(countByCategory(LIB)).toEqual([
++      { name: "AI・テクノロジー", count: 2 },
++      { name: "経済・金融", count: 1 },
++    ]);
++  });
++});

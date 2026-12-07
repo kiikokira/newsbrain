@@ -13,6 +13,7 @@ import {
   OllamaChatError,
   resolveBaseUrl,
 } from "../../../../lib/ollama-server";
+import { withSlot } from "../../../../lib/mutex";
 import {
   COACH_PROMPT_VERSION,
   STAGE_RETRY_SUFFIX,
@@ -251,14 +252,15 @@ export async function POST(request: Request) {
   }
 
   try {
-    let suggestions: string[];
-    try {
-      suggestions = await chatOnce([]);
-    } catch {
-      suggestions = await chatOnce([
-        { role: "user", content: STAGE_RETRY_SUFFIX },
-      ]);
-    }
+    const suggestions = await withSlot(async (): Promise<string[]> => {
+      try {
+        return await chatOnce([]);
+      } catch {
+        return await chatOnce([
+          { role: "user", content: STAGE_RETRY_SUFFIX },
+        ]);
+      }
+    });
     const value = { suggestions };
     cacheSetCoach(key, value);
     return NextResponse.json({ ...value, fallback: false, fromCache: false });

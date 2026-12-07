@@ -9,6 +9,8 @@
  */
 import { useCallback, useRef, useState } from "react";
 import type { Overview } from "../lib/schemas";
+import { db, type EdgeEntry } from "../lib/db";
+import { CANDIDATE_THRESHOLD } from "../lib/graph";
 import { buildExcerpts, dedupeKey } from "../lib/cache";
 import { saveArticle } from "../lib/repo/articles";
 
@@ -46,6 +48,91 @@ export interface AnalyzeAndSaveResult {
   articleId: string;
   fromCache: boolean;
   analyzedAt: string;
+}
+
+function makeEdgeId(fromId: string, toId: string): string {
+  const rand =
+    typeof crypto !== "undefined" && "randomUUID" in crypto
+      ? crypto.randomUUID().slice(0, 8)
+      : Math.floor(Math.random() * 1e9).toString(36);
+  return `edge-${Date.now()}-${rand}-${fromId.slice(0, 4)}-${toId.slice(0, 4)}`;
+}
+
+interface ProposedEdgeRaw {
+  toId: unknown;
+  type: unknown;
+  reason: unknown;
+  score: unknown;
+}
+
+/**
+ * 保存直後の関連提案をfire-and-forgetで投げる。失敗は無視し、
+ * 保存フローは壊さない（マップ画面で再試行できる）。
+ */
+function proposeRelationsFireAndForget(
+  newId: string,
+  overview: Overview,
+): void {
+  void (async () => {
+    try {
+      const others = (await db.articles.toArray()).filter(
+        (a) => a.id !== newId,
+      );
+      if (others.length === 0) return;
+      const candidates = others.slice(0, 20).map((a) => ({
+        id: a.id,
+        title: a.title,
+        summary: (a.summary ?? "").slice(0, 400),
+        category: a.category,
+      }));
+      const text = [
+        overview.summary,
+        ...overview.points,
+        overview.background,
+      ]
+        .join("\n\n")
+        .slice(0, 8000);
+      if (text.trim() === "") return;
+      const res = await fetch("/api/analyze/relations", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ newId, text, candidates }),
+      });
+      const data: unknown = await res.json().catch(() => null);
+      if (!res.ok) return;
+      const raw =
+        typeof data === "object" && data !== null && "edges" in data
+          ? (data as { edges: unknown }).edges
+          : [];
+      if (!Array.isArray(raw)) return;
+      const known = new Set(candidates.map((c) => c.id));
+      const records: EdgeEntry[] = [];
+      for (const e of raw.slice(0, 20)) {
+        if (typeof e !== "object" || e === null) continue;
+        const edge = e as ProposedEdgeRaw;
+        if (typeof edge.toId !== "string" || !known.has(edge.toId)) continue;
+        if (typeof edge.type !== "string" || edge.type.trim() === "") continue;
+        if (typeof edge.reason !== "string" || edge.reason.trim() === "") {
+          continue;
+        }
+        if (typeof edge.score !== "number" || edge.score < CANDIDATE_THRESHOLD) {
+          continue;
+        }
+        records.push({
+          id: makeEdgeId(newId, edge.toId),
+          fromId: newId,
+          toId: edge.toId,
+          type: edge.type,
+          reason: edge.reason.trim().slice(0, 500),
+          score: Math.max(0, Math.min(1, Math.round(edge.score * 100) / 100)),
+        });
+      }
+      if (records.length === 0) return;
+      await db.edges.bulkPut(records);
+    } catch {
+      // 失敗無視（マップ画面で再試行可）
+    }
+  })();
 }
 
 const INITIAL_PROGRESS: AnalyzeProgress = { stage: "要約", done: 0, total: 3 };
@@ -216,6 +303,8 @@ export function useAnalyze() {
           background: r.overview.background,
         });
         setState((s) => ({ ...s, articleId: record.id, analyzedAt }));
+        // 保存直後の関連提案はfire-and-forget（失敗しても保存フローは壊さない）
+        proposeRelationsFireAndForget(record.id, r.overview);
         return { articleId: record.id, fromCache: r.fromCache, analyzedAt };
       } catch {
         setState((s) => ({ ...s, error: "確認できない" }));

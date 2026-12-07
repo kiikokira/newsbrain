@@ -341,42 +341,89 @@ export default function ReviewPage() {
                   )}
                 </div>
                 <p className="mt-2 font-medium">{quiz.question}</p>
+                {quiz.type === "choice" &&
+                  quiz.choices !== undefined &&
+                  quiz.choices.length >= 2 && (
+                    <fieldset className="mt-2">
+                      <legend className="text-sm text-slate-600 dark:text-slate-300">
+                        選択肢から1つ選んでください
+                      </legend>
+                      <div className="mt-1 flex flex-col gap-1">
+                        {quiz.choices.map((choice) => (
+                          <label
+                            key={choice}
+                            className="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-300 px-3 py-1 text-sm dark:border-slate-700"
+                          >
+                            <input
+                              type="radio"
+                              name={`answer-${quiz.id}`}
+                              value={choice}
+                              checked={
+                                (answers[quiz.id] ?? "") === choice
+                              }
+                              onChange={() =>
+                                setAnswers((prev) => ({
+                                  ...prev,
+                                  [quiz.id]: choice,
+                                }))
+                              }
+                            />
+                            <span>{choice}</span>
+                          </label>
+                        ))}
+                      </div>
+                    </fieldset>
+                  )}
                 {quiz.type === "truefalse" && (
                   <div className="mt-2 flex gap-2">
-                    {(["○", "×"] as const).map((mark) => (
-                      <button
-                        key={mark}
-                        type="button"
-                        onClick={() =>
-                          setAnswers((prev) => ({ ...prev, [quiz.id]: mark }))
-                        }
-                        className="rounded-lg border border-slate-300 px-3 py-1 text-sm dark:border-slate-700"
-                      >
-                        {mark}
-                      </button>
-                    ))}
+                    {(["○", "×"] as const).map((mark) => {
+                      const selected = (answers[quiz.id] ?? "") === mark;
+                      return (
+                        <button
+                          key={mark}
+                          type="button"
+                          aria-pressed={selected}
+                          onClick={() =>
+                            setAnswers((prev) => ({ ...prev, [quiz.id]: mark }))
+                          }
+                          className={`rounded-lg border px-3 py-1 text-sm ${
+                            selected
+                              ? "border-slate-900 bg-slate-900 text-white dark:border-slate-100 dark:bg-slate-100 dark:text-slate-900"
+                              : "border-slate-300 dark:border-slate-700"
+                          }`}
+                        >
+                          {mark}
+                        </button>
+                      );
+                    })}
                   </div>
                 )}
-                <label className="mt-2 flex flex-col gap-1 text-sm">
-                  <span>あなたの解答</span>
-                  <input
-                    type="text"
-                    value={answers[quiz.id] ?? ""}
-                    onChange={(e) =>
-                      setAnswers((prev) => ({
-                        ...prev,
-                        [quiz.id]: e.target.value,
-                      }))
-                    }
-                    placeholder={
-                      quiz.type === "truefalse"
-                        ? "○ か × で答えてください"
-                        : "解答を入力してください"
-                    }
-                    aria-label={`解答（${quiz.id}）`}
-                    className="rounded-lg border border-slate-300 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-900"
-                  />
-                </label>
+                {!(
+                  quiz.type === "choice" &&
+                  quiz.choices !== undefined &&
+                  quiz.choices.length >= 2
+                ) && (
+                  <label className="mt-2 flex flex-col gap-1 text-sm">
+                    <span>あなたの解答</span>
+                    <input
+                      type="text"
+                      value={answers[quiz.id] ?? ""}
+                      onChange={(e) =>
+                        setAnswers((prev) => ({
+                          ...prev,
+                          [quiz.id]: e.target.value,
+                        }))
+                      }
+                      placeholder={
+                        quiz.type === "truefalse"
+                          ? "○ か × で答えてください"
+                          : "解答を入力してください"
+                      }
+                      aria-label={`解答（${quiz.id}）`}
+                      className="rounded-lg border border-slate-300 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-900"
+                    />
+                  </label>
+                )}
                 <div className="mt-2">
                   <button
                     type="button"

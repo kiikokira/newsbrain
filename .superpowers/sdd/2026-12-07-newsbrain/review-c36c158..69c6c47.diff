@@ -1,0 +1,730 @@
+# Review package: c36c15892c6089446a8985a4f92163f6903b3e73..69c6c4794a488a0d0fbb2e184a8acffb0b997140
+
+## Commits
+69c6c47 feat: ollama status and settings
+
+## Files changed
+ app/api/ollama/chat/route.ts   |  78 +++++++++++
+ app/api/ollama/models/route.ts |  19 +++
+ app/api/ollama/status/route.ts |  21 +++
+ app/settings/page.tsx          | 305 +++++++++++++++++++++++++++++++++++++++--
+ components/OllamaBadge.tsx     |  49 +++++++
+ hooks/useOllamaStatus.ts       |  68 +++++++++
+ lib/ollama.ts                  |  92 +++++++++++++
+ tests/ollama.test.ts           |  18 +++
+ 8 files changed, 642 insertions(+), 8 deletions(-)
+
+## Diff
+diff --git a/app/api/ollama/chat/route.ts b/app/api/ollama/chat/route.ts
+new file mode 100644
+index 0000000..7912a1f
+--- /dev/null
++++ b/app/api/ollama/chat/route.ts
+@@ -0,0 +1,78 @@
++import { NextResponse } from "next/server";
++import { getEnv } from "../../../../lib/env";
++import { assertLocalOllamaUrl, resolveBaseUrl } from "../../../../lib/ollama";
++
++interface ChatMessage {
++  role: string;
++  content: string;
++}
++
++interface ChatBody {
++  model?: string;
++  messages?: ChatMessage[];
++  baseUrl?: string;
++  options?: Record<string, unknown>;
++}
++
++/**
++ * 豎守畑繝√Ε繝・ヨ繝励Ο繧ｭ繧ｷ・・llama `/api/chat` 貅匁侠縲《tream:false・峨・+ * 繝悶Λ繧ｦ繧ｶ縺ｯ逶ｴ謗･Ollama繧貞他縺ｰ縺壹∝ｿ・★縺薙・邨瑚ｷｯ繧剃ｽｿ縺・・+ */
++export async function POST(request: Request) {
++  let body: ChatBody;
++  try {
++    body = (await request.json()) as ChatBody;
++  } catch {
++    return NextResponse.json({ message: "遒ｺ隱阪〒縺阪↑縺・ }, { status: 400 });
++  }
++
++  if (!Array.isArray(body.messages) || body.messages.length === 0) {
++    return NextResponse.json({ message: "遒ｺ隱阪〒縺阪↑縺・ }, { status: 400 });
++  }
++
++  const base = resolveBaseUrl(body.baseUrl);
++  try {
++    assertLocalOllamaUrl(base);
++  } catch {
++    return NextResponse.json({ message: "遒ｺ隱阪〒縺阪↑縺・ }, { status: 400 });
++  }
++
++  const model = (body.model ?? "").trim() || getEnv().ollamaModel;
++
++  const controller = new AbortController();
++  const timer = setTimeout(() => controller.abort(), 120000);
++  try {
++    const res = await fetch(`${base}/api/chat`, {
++      method: "POST",
++      headers: { "Content-Type": "application/json" },
++      body: JSON.stringify({
++        model,
++        messages: body.messages,
++        stream: false,
++        ...(body.options ? { options: body.options } : {}),
++      }),
++      signal: controller.signal,
++    });
++    if (!res.ok) {
++      return NextResponse.json(
++        {
++          message:
++            "Ollama縺ｫ謗･邯壹〒縺阪∪縺帙ｓ縲０llama繧定ｵｷ蜍輔＠縺ｦ縺九ｉ縲√ｂ縺・ｸ蠎ｦ縺願ｩｦ縺励￥縺縺輔＞縲・,
++        },
++        { status: 502 },
++      );
++    }
++    const data: unknown = await res.json().catch(() => null);
++    return NextResponse.json(data);
++  } catch {
++    return NextResponse.json(
++      {
++        message:
++          "Ollama縺ｫ謗･邯壹〒縺阪∪縺帙ｓ縲０llama繧定ｵｷ蜍輔＠縺ｦ縺九ｉ縲√ｂ縺・ｸ蠎ｦ縺願ｩｦ縺励￥縺縺輔＞縲・,
++      },
++      { status: 502 },
++    );
++  } finally {
++    clearTimeout(timer);
++  }
++}
+diff --git a/app/api/ollama/models/route.ts b/app/api/ollama/models/route.ts
+new file mode 100644
+index 0000000..887c701
+--- /dev/null
++++ b/app/api/ollama/models/route.ts
+@@ -0,0 +1,19 @@
++import { NextResponse } from "next/server";
++import { listModels, resolveBaseUrl } from "../../../../lib/ollama";
++
++export async function GET(request: Request) {
++  const url = new URL(request.url);
++  const override = url.searchParams.get("baseUrl") ?? undefined;
++  try {
++    const models = await listModels(override);
++    return NextResponse.json({
++      models,
++      baseUrl: resolveBaseUrl(override),
++    });
++  } catch {
++    return NextResponse.json(
++      { models: [], message: "遒ｺ隱阪〒縺阪↑縺・ },
++      { status: 500 },
++    );
++  }
++}
+diff --git a/app/api/ollama/status/route.ts b/app/api/ollama/status/route.ts
+new file mode 100644
+index 0000000..06b113b
+--- /dev/null
++++ b/app/api/ollama/status/route.ts
+@@ -0,0 +1,21 @@
++import { NextResponse } from "next/server";
++import { checkOllama, classifyStatus, resolveBaseUrl } from "../../../../lib/ollama";
++
++export async function GET(request: Request) {
++  const url = new URL(request.url);
++  const override = url.searchParams.get("baseUrl") ?? undefined;
++  try {
++    const result = await checkOllama(override);
++    const state = classifyStatus(result, false);
++    return NextResponse.json({
++      state,
++      models: result.models,
++      baseUrl: resolveBaseUrl(override),
++    });
++  } catch {
++    return NextResponse.json(
++      { state: "error", models: [], message: "遒ｺ隱阪〒縺阪↑縺・ },
++      { status: 500 },
++    );
++  }
++}
+diff --git a/app/settings/page.tsx b/app/settings/page.tsx
+index 6989212..bc29965 100644
+--- a/app/settings/page.tsx
++++ b/app/settings/page.tsx
+@@ -1,34 +1,323 @@
++"use client";
++
++import { useEffect, useState } from "react";
++import OllamaBadge, { getOllamaMessage } from "../../components/OllamaBadge";
++import { useOllamaStatus } from "../../hooks/useOllamaStatus";
+ import { getEnv } from "../../lib/env";
++import {
++  classifyStatus,
++  type OllamaStatusState,
++} from "../../lib/ollama";
++
++interface SavedSettings {
++  baseUrl: string;
++  model: string;
++  contextLen: number;
++}
++
++const DB_NAME = "newsbrain";
++const STORE_NAME = "settings";
++const SETTINGS_KEY = "ollama";
++const LS_KEY = "newsbrain.settings";
++
++function openDb(): Promise<IDBDatabase> {
++  return new Promise((resolve, reject) => {
++    const req = indexedDB.open(DB_NAME, 1);
++    req.onupgradeneeded = () => {
++      if (!req.result.objectStoreNames.contains(STORE_NAME)) {
++        req.result.createObjectStore(STORE_NAME);
++      }
++    };
++    req.onsuccess = () => resolve(req.result);
++    req.onerror = () => reject(req.error ?? new Error("遒ｺ隱阪〒縺阪↑縺・));
++  });
++}
++
++async function loadSettings(): Promise<SavedSettings | null> {
++  try {
++    const db = await openDb();
++    try {
++      const value = await new Promise<SavedSettings | null>(
++        (resolve, reject) => {
++          const tx = db.transaction(STORE_NAME, "readonly");
++          const req = tx.objectStore(STORE_NAME).get(SETTINGS_KEY);
++          req.onsuccess = () =>
++            resolve((req.result as SavedSettings | undefined) ?? null);
++          req.onerror = () => reject(req.error ?? new Error("遒ｺ隱阪〒縺阪↑縺・));
++        },
++      );
++      if (value) return value;
++    } finally {
++      db.close();
++    }
++  } catch {
++    // IndexedDB荳榊庄譎ゅ・ localStorage 縺ｫ繝輔か繝ｼ繝ｫ繝舌ャ繧ｯ
++  }
++  try {
++    const raw = localStorage.getItem(LS_KEY);
++    if (raw) return JSON.parse(raw) as SavedSettings;
++  } catch {
++    // 隱ｭ縺ｿ蜃ｺ縺帙↑縺代ｌ縺ｰ譌｢螳壼､繧剃ｽｿ縺・+  }
++  return null;
++}
++
++async function storeSettings(value: SavedSettings): Promise<void> {
++  try {
++    const db = await openDb();
++    try {
++      await new Promise<void>((resolve, reject) => {
++        const tx = db.transaction(STORE_NAME, "readwrite");
++        tx.objectStore(STORE_NAME).put(value, SETTINGS_KEY);
++        tx.oncomplete = () => resolve();
++        tx.onerror = () => reject(tx.error ?? new Error("遒ｺ隱阪〒縺阪↑縺・));
++      });
++    } finally {
++      db.close();
++    }
++  } catch {
++    // IndexedDB荳榊庄縺ｧ繧・localStorage 縺ｫ縺ｯ谿九☆
++  }
++  try {
++    localStorage.setItem(LS_KEY, JSON.stringify(value));
++  } catch {
++    // 菫晏ｭ倥〒縺阪↑縺上※繧ら判髱｢縺ｫ縺ｯ謌仙粥繝ｻ螟ｱ謨励ｒ陦ｨ遉ｺ蛛ｴ縺ｧ謇ｱ縺・+  }
++}
+ 
+ export default function SettingsPage() {
+   const env = getEnv();
++  const headerStatus = useOllamaStatus();
++
++  const [baseUrl, setBaseUrl] = useState(env.ollamaBaseUrl);
++  const [model, setModel] = useState(env.ollamaModel);
++  const [contextLen, setContextLen] = useState(env.contextLen);
++  const [models, setModels] = useState<string[]>([]);
++  const [testState, setTestState] =
++    useState<OllamaStatusState | null>(null);
++  const [testing, setTesting] = useState(false);
++  const [saving, setSaving] = useState(false);
++  const [notice, setNotice] = useState<string | null>(null);
++
++  useEffect(() => {
++    let cancelled = false;
++    void loadSettings().then((saved) => {
++      if (cancelled || !saved) return;
++      if (saved.baseUrl) setBaseUrl(saved.baseUrl);
++      if (saved.model) setModel(saved.model);
++      if (typeof saved.contextLen === "number" && saved.contextLen > 0) {
++        setContextLen(saved.contextLen);
++      }
++    });
++    return () => {
++      cancelled = true;
++    };
++    // eslint-disable-next-line react-hooks/exhaustive-deps
++  }, []);
++
++  async function fetchModels(base: string): Promise<string[]> {
++    const res = await fetch(
++      `/api/ollama/models?baseUrl=${encodeURIComponent(base)}`,
++      { cache: "no-store" },
++    );
++    if (!res.ok) return [];
++    const data = (await res.json()) as { models?: unknown };
++    return Array.isArray(data.models)
++      ? (data.models as unknown[]).filter(
++          (m): m is string => typeof m === "string",
++        )
++      : [];
++  }
++
++  async function handleTest() {
++    setTesting(true);
++    setNotice(null);
++    try {
++      const [statusRes, modelList] = await Promise.all([
++        fetch(
++          `/api/ollama/status?baseUrl=${encodeURIComponent(baseUrl)}`,
++          { cache: "no-store" },
++        ),
++        fetchModels(baseUrl),
++      ]);
++      setModels(modelList);
++      if (!statusRes.ok) {
++        setTestState("error");
++        return;
++      }
++      const data = (await statusRes.json()) as {
++        state?: OllamaStatusState;
++        models?: string[];
++      };
++      const list = Array.isArray(data.models) ? data.models : modelList;
++      if (
++        data.state === "connected" ||
++        data.state === "down" ||
++        data.state === "no-model"
++      ) {
++        setTestState(data.state);
++      } else {
++        setTestState(
++          classifyStatus({ ok: true, models: list }, false),
++        );
++      }
++      if (modelList.length > 0 && !modelList.includes(model)) {
++        setModel(modelList[0]);
++      }
++    } catch {
++      setTestState("error");
++    } finally {
++      setTesting(false);
++    }
++  }
++
++  async function handleSave(e: React.FormEvent) {
++    e.preventDefault();
++    setSaving(true);
++    setNotice(null);
++    const parsed = Number(contextLen);
++    if (!Number.isFinite(parsed) || parsed <= 0) {
++      setNotice("context髟ｷ縺ｫ縺ｯ1莉･荳翫・謨ｰ蛟､繧貞・蜉帙＠縺ｦ縺上□縺輔＞縲・);
++      setSaving(false);
++      return;
++    }
++    await storeSettings({
++      baseUrl: baseUrl.trim() || env.ollamaBaseUrl,
++      model: model.trim() || env.ollamaModel,
++      contextLen: Math.floor(parsed),
++    });
++    setSaving(false);
++    setNotice("險ｭ螳壹ｒ菫晏ｭ倥＠縺ｾ縺励◆縲・);
++  }
++
++  const testMessage = testState ? getOllamaMessage(testState) : null;
++
+   return (
+     <section className="flex flex-col gap-4">
+       <h1 className="text-2xl font-bold">險ｭ螳・/h1>
+-      <p className="text-slate-600 dark:text-slate-300">
+-        Ollama縺ｸ縺ｮ謗･邯夊ｨｭ螳壹ｒ螟画峩縺ｧ縺阪∪縺吶ゆｿ晏ｭ倥・莉慕ｵ・∩縺ｯ莉雁ｾ後・繧ｿ繧ｹ繧ｯ縺ｧ霑ｽ蜉縺励∪縺吶・-      </p>
+-      <form className="flex flex-col gap-4">
++      <OllamaBadge state={headerStatus.state} />
++
++      <form onSubmit={handleSave} className="flex flex-col gap-4">
+         <label className="flex flex-col gap-1 text-sm">
+           <span className="font-medium">謗･邯壼・URL・・LLAMA_BASE_URL・・/span>
+           <input
+             name="ollamaBaseUrl"
+-            defaultValue={env.ollamaBaseUrl}
++            value={baseUrl}
++            onChange={(e) => setBaseUrl(e.target.value)}
+             className="rounded-lg border border-slate-300 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-900"
+           />
+         </label>
+-        <label className="flex flex-col gap-1 text-sm">
++
++        <div className="flex flex-col gap-1 text-sm">
+           <span className="font-medium">繝｢繝・Ν蜷搾ｼ・LLAMA_MODEL・・/span>
++          <div className="flex gap-2">
++            <input
++              name="ollamaModel"
++              value={model}
++              onChange={(e) => setModel(e.target.value)}
++              className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-900"
++            />
++            <button
++              type="button"
++              onClick={() => {
++                setTesting(true);
++                void fetchModels(baseUrl)
++                  .then((list) => {
++                    setModels(list);
++                    if (list.length > 0) setModel(list[0]);
++                  })
++                  .catch(() => setModels([]))
++                  .finally(() => setTesting(false));
++              }}
++              className="shrink-0 rounded-lg border border-slate-300 px-3 py-2 text-sm dark:border-slate-700"
++            >
++              荳隕ｧ譖ｴ譁ｰ
++            </button>
++          </div>
++          {models.length > 0 ? (
++            <label className="flex flex-col gap-1">
++              <span className="text-xs text-slate-500 dark:text-slate-400">
++                蟆主・貂医∩繝｢繝・Ν縺九ｉ驕ｸ謚・+              </span>
++              <select
++                value={models.includes(model) ? model : ""}
++                onChange={(e) => {
++                  if (e.target.value) setModel(e.target.value);
++                }}
++                className="rounded-lg border border-slate-300 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-900"
++              >
++                {!models.includes(model) && (
++                  <option value="">驕ｸ謚槭＠縺ｦ縺上□縺輔＞</option>
++                )}
++                {models.map((m) => (
++                  <option key={m} value={m}>
++                    {m}
++                  </option>
++                ))}
++              </select>
++            </label>
++          ) : (
++            <p className="text-xs text-slate-500 dark:text-slate-400">
++              繝｢繝・Ν荳隕ｧ縺檎ｩｺ縺ｧ縺吶ょｰ主・譯亥・: `ollama pull {env.ollamaModel}`
++              繧貞ｮ溯｡後＠縺ｦ繝｢繝・Ν繧偵う繝ｳ繧ｹ繝医・繝ｫ縺励※縺上□縺輔＞縲・+            </p>
++          )}
++        </div>
++
++        <label className="flex flex-col gap-1 text-sm">
++          <span className="font-medium">context髟ｷ</span>
+           <input
+-            name="ollamaModel"
+-            defaultValue={env.ollamaModel}
++            name="contextLen"
++            type="number"
++            min={1}
++            value={contextLen}
++            onChange={(e) => setContextLen(Number(e.target.value))}
+             className="rounded-lg border border-slate-300 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-900"
+           />
+         </label>
++
++        <div className="flex flex-wrap gap-2">
++          <button
++            type="button"
++            onClick={() => void handleTest()}
++            disabled={testing}
++            className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900"
++          >
++            {testing ? "遒ｺ隱堺ｸｭ窶ｦ" : "謗･邯壹ユ繧ｹ繝・}
++          </button>
++          <button
++            type="submit"
++            disabled={saving}
++            className="rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium disabled:opacity-50 dark:border-slate-700"
++          >
++            {saving ? "菫晏ｭ倅ｸｭ窶ｦ" : "菫晏ｭ・}
++          </button>
++        </div>
++
++        {testing && (
++          <p className="text-sm text-slate-600 dark:text-slate-300">
++            蜃ｦ逅・ｸｭ窶ｦ
++          </p>
++        )}
++        {testState && (
++          <div className="flex flex-col gap-1">
++            <OllamaBadge state={testState} />
++            {testMessage ? null : testState === "error" ? (
++              <p className="text-xs text-slate-500 dark:text-slate-400">
++                遒ｺ隱阪〒縺阪↑縺・+              </p>
++            ) : null}
++          </div>
++        )}
++        {notice && (
++          <p role="status" className="text-sm">
++            {notice}
++          </p>
++        )}
+         <p className="text-xs text-slate-500 dark:text-slate-400">
+           迴ｾ蝨ｨ縺ｮ譌｢螳壼､: {env.ollamaBaseUrl} / {env.ollamaModel}
+         </p>
+       </form>
+     </section>
+   );
+ }
+diff --git a/components/OllamaBadge.tsx b/components/OllamaBadge.tsx
+new file mode 100644
+index 0000000..3947895
+--- /dev/null
++++ b/components/OllamaBadge.tsx
+@@ -0,0 +1,49 @@
++import type { OllamaStatusState } from "../lib/ollama";
++
++const LABEL: Record<OllamaStatusState, string> = {
++  connected: "謗･邯壻ｸｭ",
++  checking: "遒ｺ隱堺ｸｭ",
++  down: "譛ｪ謗･邯・,
++  "no-model": "繝｢繝・Ν縺ｪ縺・,
++  busy: "蜃ｦ逅・ｸｭ",
++  error: "遒ｺ隱阪〒縺阪↑縺・,
++};
++
++const STYLE: Record<OllamaStatusState, string> = {
++  connected: "bg-emerald-100 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200",
++  checking: "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300",
++  down: "bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200",
++  "no-model":
++    "bg-amber-100 text-amber-800 dark:bg-amber-900 dark:text-amber-200",
++  busy: "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300",
++  error: "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300",
++};
++
++export function getOllamaMessage(state: OllamaStatusState): string | null {
++  if (state === "down") {
++    return "Ollama縺ｫ謗･邯壹〒縺阪∪縺帙ｓ縲０llama繧定ｵｷ蜍輔＠縺ｦ縺九ｉ縲√ｂ縺・ｸ蠎ｦ縺願ｩｦ縺励￥縺縺輔＞縲・;
++  }
++  if (state === "no-model") {
++    return "AI繝｢繝・Ν縺瑚ｦ九▽縺九ｊ縺ｾ縺帙ｓ縲０llama縺ｫ繝｢繝・Ν繧偵う繝ｳ繧ｹ繝医・繝ｫ縺励※縺上□縺輔＞縲・;
++  }
++  return null;
++}
++
++export default function OllamaBadge({ state }: { state: OllamaStatusState }) {
++  const message = getOllamaMessage(state);
++  return (
++    <span className="inline-flex flex-col gap-1">
++      <span
++        role="status"
++        className={`inline-flex w-fit items-center rounded-full px-3 py-1 text-xs font-medium ${STYLE[state]}`}
++      >
++        Ollama: {LABEL[state]}
++      </span>
++      {message && (
++        <span className="text-xs text-slate-600 dark:text-slate-300">
++          {message}
++        </span>
++      )}
++    </span>
++  );
++}
+diff --git a/hooks/useOllamaStatus.ts b/hooks/useOllamaStatus.ts
+new file mode 100644
+index 0000000..9af532e
+--- /dev/null
++++ b/hooks/useOllamaStatus.ts
+@@ -0,0 +1,68 @@
++"use client";
++
++import { useCallback, useEffect, useRef, useState } from "react";
++import {
++  classifyStatus,
++  type OllamaStatusState,
++} from "../lib/ollama";
++
++export interface OllamaStatus {
++  state: OllamaStatusState;
++  models: string[];
++  /** 謇句虚繝・せ繝医ｄ蛻晏屓蜿門ｾ励・螳溯｡御ｸｭ */
++  busy: boolean;
++  /** 謇句虚縺ｧ蜀榊叙蠕励☆繧具ｼ医・繧ｦ繝ｳ繝域凾縺ｯ閾ｪ蜍輔〒1蝗槭・縺ｿ縲｝olling縺励↑縺・ｼ・*/
++  refresh: () => Promise<void>;
++}
++
++/**
++ * 繝槭え繝ｳ繝域凾縺ｫ1蝗槭□縺大叙蠕励＠縲√≠縺ｨ縺ｯ謇句虚繝・せ繝医〒縺ｮ縺ｿ譖ｴ譁ｰ縺吶ｋ縲・+ * polling縺ｯ縺励↑縺・Ｃusy譎ゅ・ state 縺・"busy"・亥・逅・ｸｭ陦ｨ遉ｺ・峨↓縺ｪ繧九・+ */
++export function useOllamaStatus(): OllamaStatus {
++  const [state, setState] = useState<OllamaStatusState>("checking");
++  const [models, setModels] = useState<string[]>([]);
++  const [busy, setBusy] = useState(false);
++  const mounted = useRef(true);
++
++  const refresh = useCallback(async () => {
++    setBusy(true);
++    setState("busy");
++    try {
++      const res = await fetch("/api/ollama/status", { cache: "no-store" });
++      if (!mounted.current) return;
++      if (!res.ok) {
++        setModels([]);
++        setState("error");
++        return;
++      }
++      const data = (await res.json()) as {
++        state?: OllamaStatusState;
++        models?: string[];
++      };
++      const nextModels = Array.isArray(data.models) ? data.models : [];
++      setModels(nextModels);
++      if (data.state === "connected" || data.state === "down" || data.state === "no-model") {
++        setState(data.state);
++      } else {
++        setState(classifyStatus({ ok: true, models: nextModels }, false));
++      }
++    } catch {
++      if (!mounted.current) return;
++      setModels([]);
++      setState("error");
++    } finally {
++      if (mounted.current) setBusy(false);
++    }
++  }, []);
++
++  useEffect(() => {
++    mounted.current = true;
++    void refresh();
++    return () => {
++      mounted.current = false;
++    };
++  }, [refresh]);
++
++  return { state, models, busy, refresh };
++}
+diff --git a/lib/ollama.ts b/lib/ollama.ts
+new file mode 100644
+index 0000000..d782666
+--- /dev/null
++++ b/lib/ollama.ts
+@@ -0,0 +1,92 @@
++import { getEnv } from "./env";
++
++export type OllamaStatusState =
++  | "connected"
++  | "checking"
++  | "down"
++  | "no-model"
++  | "busy"
++  | "error";
++
++export interface OllamaCheckResult {
++  ok: boolean;
++  models: string[];
++}
++
++/** 謗･邯壹ユ繧ｹ繝育ｵ先棡・句・逅・ｸｭ繝輔Λ繧ｰ縺九ｉ陦ｨ遉ｺ逕ｨ迥ｶ諷九ｒ豎ｺ繧√ｋ縲・*/
++export function classifyStatus(
++  result: { ok: boolean; models: string[] },
++  busy: boolean,
++): OllamaStatusState {
++  if (busy) return "busy";
++  if (!result.ok) return "down";
++  if (result.models.length === 0) return "no-model";
++  return "connected";
++}
++
++/** 蜻ｼ蜃ｺ豈弱・荳頑嶌縺阪′辟｡縺代ｌ縺ｰ env 縺ｮ譌｢螳壼､繧定ｿ斐☆縲・*/
++export function resolveBaseUrl(override?: string): string {
++  const raw = (override ?? "").trim() || getEnv().ollamaBaseUrl;
++  return raw.replace(/\/+$/, "");
++}
++
++/** SSRF髦ｲ豁｢: Ollama螳帙・ localhost 縺ｮ縺ｿ險ｱ蜿ｯ縺吶ｋ縲・*/
++export function assertLocalOllamaUrl(baseUrl: string): void {
++  const url = new URL(baseUrl);
++  if (url.protocol !== "http:" && url.protocol !== "https:") {
++    throw new Error("Ollama縺ｮURL縺御ｸ肴ｭ｣縺ｧ縺・);
++  }
++  const host = url.hostname.toLowerCase();
++  if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1") {
++    throw new Error("Ollama縺ｸ縺ｮ謗･邯壹・localhost縺ｮ縺ｿ險ｱ蜿ｯ縺輔ｌ縺ｦ縺・∪縺・);
++  }
++}
++
++function extractModelNames(data: unknown): string[] {
++  if (typeof data !== "object" || data === null) return [];
++  const models = (data as { models?: unknown }).models;
++  if (!Array.isArray(models)) return [];
++  const names: string[] = [];
++  for (const m of models) {
++    if (typeof m === "object" && m !== null) {
++      const name = (m as { name?: unknown }).name;
++      if (typeof name === "string" && name.length > 0) names.push(name);
++    }
++  }
++  return names;
++}
++
++async function fetchTags(
++  base: string,
++  timeoutMs: number,
++): Promise<{ res: Response } | { res: null }> {
++  const controller = new AbortController();
++  const timer = setTimeout(() => controller.abort(), timeoutMs);
++  try {
++    const res = await fetch(`${base}/api/tags`, {
++      signal: controller.signal,
++      cache: "no-store",
++    });
++    return { res };
++  } catch {
++    return { res: null };
++  } finally {
++    clearTimeout(timer);
++  }
++}
++
++/** 繧ｵ繝ｼ繝舌・蟆ら畑: `/api/tags` 縺ｧ逍朱夂｢ｺ隱阪☆繧九ゅち繧､繝繧｢繧ｦ繝・遘偵・*/
++export async function checkOllama(baseUrl?: string): Promise<OllamaCheckResult> {
++  const base = resolveBaseUrl(baseUrl);
++  assertLocalOllamaUrl(base);
++  const { res } = await fetchTags(base, 8000);
++  if (res === null || !res.ok) return { ok: false, models: [] };
++  const data: unknown = await res.json().catch(() => null);
++  return { ok: true, models: extractModelNames(data) };
++}
++
++/** 繧ｵ繝ｼ繝舌・蟆ら畑: 繝｢繝・Ν蜷堺ｸ隕ｧ繧定ｿ斐☆縲ら鮪騾壻ｸ榊庄譎ゅ・遨ｺ驟榊・縲・*/
++export async function listModels(baseUrl?: string): Promise<string[]> {
++  const result = await checkOllama(baseUrl);
++  return result.ok ? result.models : [];
++}
+diff --git a/tests/ollama.test.ts b/tests/ollama.test.ts
+new file mode 100644
+index 0000000..d98f90a
+--- /dev/null
++++ b/tests/ollama.test.ts
+@@ -0,0 +1,18 @@
++import { describe, expect, it } from "vitest";
++import { classifyStatus } from "../lib/ollama";
++
++describe("classifyStatus", () => {
++  it("謗･邯壻ｸ榊庄縺ｯdown", () => {
++    expect(classifyStatus({ ok: false, models: [] }, false)).toBe("down");
++  });
++
++  it("繝｢繝・Ν辟｡縺励・no-model", () => {
++    expect(classifyStatus({ ok: true, models: [] }, false)).toBe("no-model");
++  });
++
++  it("謗･邯夲ｼ九Δ繝・Ν譛峨ｊ縺ｯconnected", () => {
++    expect(classifyStatus({ ok: true, models: ["qwen3.5:4b"] }, false)).toBe(
++      "connected",
++    );
++  });
++});

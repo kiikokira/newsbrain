@@ -81,6 +81,8 @@ export type Outlook = z.infer<typeof OutlookSchema>;
 /** 問題形式。各型1問以上が必須。 */
 export const QUIZ_TYPES = ["choice", "truefalse", "short"] as const;export type QuizType = (typeof QUIZ_TYPES)[number];
 
+const TRUEFALSE_MARKS = ["○", "×"] as const;
+
 const QuizQuestionSchema = z
   .object({
     type: z.enum(QUIZ_TYPES),
@@ -89,11 +91,41 @@ const QuizQuestionSchema = z
     answer: nonEmpty,
     explanation: nonEmpty,
   })
-  .refine(
-    (v) =>
-      v.type !== "choice" || (v.choices !== undefined && v.choices.length >= 2),
-    { message: "choice型はchoicesを2件以上必要とします" },
-  );
+  .superRefine((v, ctx) => {
+    if (v.type === "choice") {
+      if (v.choices === undefined || v.choices.length < 2) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "choice型はchoicesを2件以上必要とします",
+        });
+      } else if (!v.choices.includes(v.answer)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "choice型のanswerはchoicesのいずれかと一致させてください",
+        });
+      }
+    }
+    if (v.type === "truefalse") {
+      if (!(TRUEFALSE_MARKS as readonly string[]).includes(v.answer)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "truefalse型のanswerは「○」か「×」にしてください",
+        });
+      }
+      if (v.choices !== undefined) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "truefalse型にchoicesは付けないでください",
+        });
+      }
+    }
+    if (v.type === "short" && v.choices !== undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "short型にchoicesは付けないでください",
+      });
+    }
+  });
 
 export const QuizSchema = z
   .object({

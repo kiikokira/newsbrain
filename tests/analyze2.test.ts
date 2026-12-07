@@ -76,3 +76,76 @@ describe("analyze2 core", () => {
       QuizSchema.safeParse({ questions: [validQuiz.questions[0]] }).success,
     ).toBe(false));
 });
+
+describe("quiz type constraints", () => {
+  const base = {
+    question: "記事の要点として正しいものはどれか。",
+    explanation: "記事の要点に基づく解説である。",
+  };
+
+  it("rejects choice answer not in choices", () =>
+    expect(
+      QuizSchema.safeParse({
+        questions: [
+          { ...base, type: "choice", choices: ["A", "B"], answer: "C" },
+          { ...base, type: "truefalse", question: "Q2", answer: "○" },
+          { ...base, type: "short", question: "Q3", answer: "確認できない" },
+        ],
+      }).success,
+    ).toBe(false));
+
+  it("rejects choice with fewer than 2 choices", () =>
+    expect(
+      QuizSchema.safeParse({
+        questions: [
+          { ...base, type: "choice", choices: ["A"], answer: "A" },
+          { ...base, type: "truefalse", question: "Q2", answer: "×" },
+          { ...base, type: "short", question: "Q3", answer: "確認できない" },
+        ],
+      }).success,
+    ).toBe(false));
+
+  it("rejects truefalse answer other than ○/×", () =>
+    expect(
+      QuizSchema.safeParse({
+        questions: [
+          { ...base, type: "choice", choices: ["A", "B"], answer: "A" },
+          { ...base, type: "truefalse", question: "Q2", answer: "はい" },
+          { ...base, type: "short", question: "Q3", answer: "確認できない" },
+        ],
+      }).success,
+    ).toBe(false));
+
+  it("rejects truefalse with choices", () =>
+    expect(
+      QuizSchema.safeParse({
+        questions: [
+          { ...base, type: "choice", choices: ["A", "B"], answer: "A" },
+          { ...base, type: "truefalse", question: "Q2", answer: "○", choices: ["○", "×"] },
+          { ...base, type: "short", question: "Q3", answer: "確認できない" },
+        ],
+      }).success,
+    ).toBe(false));
+
+  it("rejects short with choices", () =>
+    expect(
+      QuizSchema.safeParse({
+        questions: [
+          { ...base, type: "choice", choices: ["A", "B"], answer: "B" },
+          { ...base, type: "truefalse", question: "Q2", answer: "×" },
+          { ...base, type: "short", question: "Q3", answer: "答え", choices: ["答え"] },
+        ],
+      }).success,
+    ).toBe(false));
+
+  it("accepts choice answer equal to one of choices", () =>
+    expect(
+      QuizSchema.safeParse({
+        questions: [
+          { ...base, type: "choice", choices: ["A", "B"], answer: "B" },
+          { ...base, type: "truefalse", question: "Q2", answer: "×" },
+          { ...base, type: "short", question: "Q3", answer: "確認できない" },
+        ],
+      }).success,
+    ).toBe(true));
+});

@@ -52,6 +52,8 @@ export interface QuizEntry {
   articleId: string;
   type: string;
   question: string;
+  /** choice型の選択肢。旧データには無いため任意。 */
+  choices?: string[];
   answer: string;
 }
 

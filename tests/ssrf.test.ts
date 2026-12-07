@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
-import { isAllowedUrl, resolveAndValidate } from "../lib/ssrf";
+import {
+  isAllowedUrl,
+  parseNumericIPv4,
+  resolveAndValidate,
+} from "../lib/ssrf";
 import {
   EXCERPT_CHARS,
   EXCERPT_COUNT,
@@ -38,12 +42,46 @@ describe("isAllowedUrl", () => {
     expect(isAllowedUrl("not a url")).toBe(false);
     expect(isAllowedUrl("")).toBe(false);
   });
+
+  it.each([
+    "http://2130706433/",
+    "http://0x7f.0.0.1/",
+    "http://0x7F000001/",
+    "http://0177.0.0.1/",
+    "http://127.0.0.1./",
+    "http://3232235521/",
+  ])("数値リテラル私的IPを拒否する: %s", (url) => {
+    expect(isAllowedUrl(url)).toBe(false);
+  });
+});
+
+describe("parseNumericIPv4", () => {
+  it.each([
+    ["2130706433", "127.0.0.1"],
+    ["0x7f.0.0.1", "127.0.0.1"],
+    ["0x7F000001", "127.0.0.1"],
+    ["0177.0.0.1", "127.0.0.1"],
+    ["3232235521", "192.168.0.1"],
+    ["10.0.0.1", "10.0.0.1"],
+  ])("変換する: %s -> %s", (input, expected) => {
+    expect(parseNumericIPv4(input)).toBe(expected);
+  });
+
+  it.each(["example.com", "", "1.2.3.4.5", "0x", "09.0.0.1", "999.999.999.999"])(
+    "ホスト名・不正値はnull: %s",
+    (input) => {
+      expect(parseNumericIPv4(input)).toBeNull();
+    },
+  );
 });
 
 describe("resolveAndValidate", () => {
   it.each([
     "http://localhost/news",
     "http://127.0.0.1/news",
+    "http://2130706433/news",
+    "http://0x7f.0.0.1/news",
+    "http://0177.0.0.1/news",
     "http://10.0.0.1/news",
     "http://192.168.1.1/news",
     "http://169.254.169.254/latest/meta-data/",

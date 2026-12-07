@@ -1,0 +1,811 @@
+diff --git a/app/analyze/page.tsx b/app/analyze/page.tsx
+index c31dfb6..dadc9c9 100644
+--- a/app/analyze/page.tsx
++++ b/app/analyze/page.tsx
+@@ -1,10 +1,350 @@
++"use client";
++
++import { useState } from "react";
++import Link from "next/link";
++import { useAnalyze } from "../../hooks/useAnalyze";
++import { getArticle } from "../../lib/repo/articles";
++import type { Article } from "../../lib/validate";
++
++interface FetchedMeta {
++  title: string;
++  site: string;
++  publishedAt: string | null;
++  excerpt: string[];
++  chars: number;
++}
++
++function formatDateTime(iso: string | null | undefined): string {
++  if (!iso) return "—";
++  try {
++    return new Date(iso).toLocaleString("ja-JP");
++  } catch {
++    return iso;
++  }
++}
++
+ export default function AnalyzePage() {
++  const {
++    data,
++    fromCache,
++    error,
++    busy,
++    progress,
++    articleId,
++    analyzedAt,
++    analyzeAndSave,
++    cancel,
++    reset,
++  } = useAnalyze();
++
++  const [tab, setTab] = useState<"url" | "text">("url");
++  const [url, setUrl] = useState("");
++  const [text, setText] = useState("");
++  const [meta, setMeta] = useState<FetchedMeta | null>(null);
++  const [model, setModel] = useState("");
++  const [fetching, setFetching] = useState(false);
++  const [fetchError, setFetchError] = useState<string | null>(null);
++  const [saved, setSaved] = useState<Article | null>(null);
++  const [redisplayError, setRedisplayError] = useState<string | null>(null);
++
++  async function handleFetch() {
++    const target = url.trim();
++    if (target === "" || fetching) return;
++    setFetching(true);
++    setFetchError(null);
++    setMeta(null);
++    try {
++      const res = await fetch("/api/article/fetch", {
++        method: "POST",
++        headers: { "Content-Type": "application/json" },
++        body: JSON.stringify({ url: target }),
++      });
++      const body = (await res.json().catch(() => null)) as
++        | (Partial<FetchedMeta> & { error?: unknown })
++        | null;
++      if (!res.ok) {
++        const message =
++          body && typeof body.error === "string" && body.error !== ""
++            ? body.error
++            : "記事の取得に失敗しました";
++        setFetchError(message);
++        return;
++      }
++      const fetched: FetchedMeta = {
++        title: typeof body?.title === "string" ? body.title : "",
++        site: typeof body?.site === "string" ? body.site : "",
++        publishedAt:
++          typeof body?.publishedAt === "string" ? body.publishedAt : null,
++        excerpt: Array.isArray(body?.excerpt)
++          ? (body.excerpt as unknown[]).filter(
++              (e): e is string => typeof e === "string",
++            )
++          : [],
++        chars: typeof body?.chars === "number" ? body.chars : 0,
++      };
++      setMeta(fetched);
++      // 取得した抜粋を分析テキストに使う（全文は保持しない）
++      setText(fetched.excerpt.join("\n\n"));
++    } catch {
++      setFetchError("記事の取得に失敗しました");
++    } finally {
++      setFetching(false);
++    }
++  }
++
++  async function handleAnalyze() {
++    const inputText = text.trim();
++    if (inputText === "" || busy) return;
++    setSaved(null);
++    setRedisplayError(null);
++    const result = await analyzeAndSave({
++      text: inputText,
++      title: tab === "url" ? meta?.title || undefined : undefined,
++      site: tab === "url" ? meta?.site || undefined : undefined,
++      url: tab === "url" ? url.trim() || undefined : undefined,
++      publishedAt: tab === "url" ? (meta?.publishedAt ?? null) : null,
++      model: model.trim() !== "" ? model.trim() : undefined,
++    });
++    if (result) {
++      try {
++        const record = await getArticle(result.articleId);
++        setSaved(record);
++      } catch {
++        setRedisplayError("保存した記事を読み込めませんでした。");
++      }
++    }
++  }
++
++  async function handleRedisplay() {
++    if (!articleId) return;
++    setRedisplayError(null);
++    try {
++      const record = await getArticle(articleId);
++      if (!record) {
++        setRedisplayError("保存した記事が見つかりません。");
++        return;
++      }
++      setSaved(record);
++    } catch {
++      setRedisplayError("保存した記事を読み込めませんでした。");
++    }
++  }
++
++  function handleReset() {
++    reset();
++    setSaved(null);
++    setRedisplayError(null);
++  }
++
+   return (
+     <section className="flex flex-col gap-4">
+       <h1 className="text-2xl font-bold">分析</h1>
+-      <p className="text-slate-600 dark:text-slate-300">
+-        ニュース記事のURLや本文を入力して、AI分析を行います。入力フォームは今後のタスクで追加します。
+-      </p>
++
++      <div role="tablist" aria-label="入力方法" className="flex gap-2">
++        <button
++          type="button"
++          role="tab"
++          aria-selected={tab === "url"}
++          onClick={() => setTab("url")}
++          className={`rounded-lg px-4 py-2 text-sm font-medium ${
++            tab === "url"
++              ? "bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900"
++              : "border border-slate-300 dark:border-slate-700"
++          }`}
++        >
++          URL
++        </button>
++        <button
++          type="button"
++          role="tab"
++          aria-selected={tab === "text"}
++          onClick={() => setTab("text")}
++          className={`rounded-lg px-4 py-2 text-sm font-medium ${
++            tab === "text"
++              ? "bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900"
++              : "border border-slate-300 dark:border-slate-700"
++          }`}
++        >
++          本文
++        </button>
++      </div>
++
++      {tab === "url" && (
++        <div className="flex flex-col gap-2">
++          <label className="flex flex-col gap-1 text-sm">
++            <span className="font-medium">記事URL</span>
++            <span className="flex gap-2">
++              <input
++                type="url"
++                value={url}
++                onChange={(e) => setUrl(e.target.value)}
++                placeholder="https://example.com/article"
++                aria-label="記事URL"
++                className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-900"
++              />
++              <button
++                type="button"
++                onClick={() => void handleFetch()}
++                disabled={fetching || url.trim() === ""}
++                className="shrink-0 rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium disabled:opacity-50 dark:border-slate-700"
++              >
++                {fetching ? "取得中…" : "取得"}
++              </button>
++            </span>
++          </label>
++          {fetchError && (
++            <p role="alert" className="text-sm text-red-600 dark:text-red-400">
++              {fetchError}
++            </p>
++          )}
++          {meta && (
++            <div className="rounded-lg border border-slate-200 p-3 text-sm dark:border-slate-700">
++              <p className="font-medium">{meta.title || "（タイトルなし）"}</p>
++              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
++                {meta.site}・公開日 {formatDateTime(meta.publishedAt)}・
++                {meta.chars}字
++              </p>
++            </div>
++          )}
++        </div>
++      )}
++
++      <label className="flex flex-col gap-1 text-sm">
++        <span className="font-medium">
++          {tab === "url" ? "分析する本文（取得した抜粋）" : "分析する本文"}
++        </span>
++        <textarea
++          value={text}
++          onChange={(e) => setText(e.target.value)}
++          rows={8}
++          placeholder="ニュース記事の本文を貼り付けてください"
++          aria-label="分析する本文"
++          className="rounded-lg border border-slate-300 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-900"
++        />
++      </label>
++
++      <label className="flex flex-col gap-1 text-sm">
++        <span className="font-medium">モデル（任意・空欄は既定）</span>
++        <input
++          type="text"
++          value={model}
++          onChange={(e) => setModel(e.target.value)}
++          placeholder="例: qwen3:8b"
++          aria-label="モデル名"
++          className="rounded-lg border border-slate-300 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-900"
++        />
++      </label>
++
++      <div className="flex flex-wrap gap-2">
++        <button
++          type="button"
++          onClick={() => void handleAnalyze()}
++          disabled={busy || text.trim() === ""}
++          className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900"
++        >
++          {busy ? "分析中…" : "分析して保存"}
++        </button>
++        {busy && (
++          <button
++            type="button"
++            onClick={cancel}
++            className="rounded-lg border border-slate-300 px-4 py-2 text-sm dark:border-slate-700"
++          >
++            キャンセル
++          </button>
++        )}
++        <button
++          type="button"
++          onClick={handleReset}
++          disabled={busy}
++          className="rounded-lg border border-slate-300 px-4 py-2 text-sm disabled:opacity-50 dark:border-slate-700"
++        >
++          リセット
++        </button>
++      </div>
++
++      {busy && (
++        <p role="status" className="text-sm">
++          分析中…段階 {progress.stage}（{progress.done}/{progress.total}）
++        </p>
++      )}
++
++      {error && (
++        <p role="alert" className="text-sm text-red-600 dark:text-red-400">
++          {error}
++        </p>
++      )}
++
++      {fromCache && data && (
++        <p role="status" className="text-sm text-slate-600 dark:text-slate-300">
++          キャッシュから表示しました（再推論なし）。
++        </p>
++      )}
++
++      {data && (
++        <div className="flex flex-col gap-3 rounded-lg border border-slate-300 p-4 dark:border-slate-700">
++          <h2 className="text-lg font-bold">分析結果</h2>
++          <p className="text-xs text-slate-500 dark:text-slate-400">
++            公開日 {formatDateTime(saved?.publishedAt ?? meta?.publishedAt)}
++            　分析日 {formatDateTime(analyzedAt)}
++            　保存日時 {formatDateTime(saved?.savedAt)}
++          </p>
++          <div>
++            <h3 className="text-sm font-bold">要約</h3>
++            <p className="mt-1 text-sm">{data.summary}</p>
++          </div>
++          <div>
++            <h3 className="text-sm font-bold">要点</h3>
++            <ul className="mt-1 flex list-disc flex-col gap-1 pl-5 text-sm">
++              {data.points.map((p, i) => (
++                <li key={i}>
++                  {p}
++                  <span className="ml-2 text-xs text-slate-500 dark:text-slate-400">
++                    [{data.provenance[i] ?? "?"}]
++                  </span>
++                </li>
++              ))}
++            </ul>
++          </div>
++          <div>
++            <h3 className="text-sm font-bold">背景</h3>
++            <p className="mt-1 text-sm">{data.background}</p>
++          </div>
++          {articleId && (
++            <div className="flex flex-wrap items-center gap-2 text-sm">
++              <span>保存しました（ID: {articleId}）。</span>
++              <button
++                type="button"
++                onClick={() => void handleRedisplay()}
++                className="rounded-lg border border-slate-300 px-3 py-1 text-sm dark:border-slate-700"
++              >
++                保存済み記事を再表示
++              </button>
++              <Link href="/library" className="underline">
++                ライブラリで見る
++              </Link>
++            </div>
++          )}
++          {redisplayError && (
++            <p role="alert" className="text-sm text-red-600 dark:text-red-400">
++              {redisplayError}
++            </p>
++          )}
++          {saved?.excerpt && saved.excerpt.length > 0 && (
++            <div className="flex flex-col gap-2">
++              <h3 className="text-sm font-bold">保存した抜粋</h3>
++              {saved.excerpt.map((ex, i) => (
++                <blockquote
++                  key={i}
++                  className="border-l-2 border-slate-300 pl-3 text-sm text-slate-600 dark:border-slate-600 dark:text-slate-300"
++                >
++                  {ex}
++                </blockquote>
++              ))}
++            </div>
++          )}
++        </div>
++      )}
+     </section>
+   );
+ }
+diff --git a/hooks/useAnalyze.ts b/hooks/useAnalyze.ts
+index e7e00b4..1192ff3 100644
+--- a/hooks/useAnalyze.ts
++++ b/hooks/useAnalyze.ts
+@@ -1,83 +1,127 @@
+ "use client";
+ 
+ /**
+  * 概要分析フック。ブラウザからOllamaを直接呼ばず、
+  * 必ずNext.jsサーバー（`/api/analyze/overview`）経由で取得する。
+  * AI同時実行1（busy中は新規受付しない）、段階進捗、キャンセル対応。
++ * 同一ハッシュ＋同一モデルは再推論せずクライアントキャッシュを表示し、
++ * analyzeAndSaveで分析→保存（公開日/分析日/保存日時を分離）を一括する。
+  */
+ import { useCallback, useRef, useState } from "react";
+ import type { Overview } from "../lib/schemas";
++import { buildExcerpts, dedupeKey } from "../lib/cache";
++import { saveArticle } from "../lib/repo/articles";
+ 
+ export type AnalyzeStage = "要約" | "要点" | "背景" | "完了";
+ 
+ export interface AnalyzeProgress {
+   stage: AnalyzeStage;
+   done: number;
+   total: number;
+ }
+ 
+ export interface AnalyzeState {
+   data: Overview | null;
+   fromCache: boolean;
+   error: string | null;
+   busy: boolean;
+   progress: AnalyzeProgress;
++  /** 保存済みなら記事ID（再表示用）。保存前はnull。 */
++  articleId: string | null;
++  /** 分析が終わった日時（ISO）。保存前はnull。 */
++  analyzedAt: string | null;
++}
++
++export interface AnalyzeAndSaveInput {
++  text: string;
++  title?: string;
++  site?: string;
++  url?: string;
++  publishedAt?: string | null;
++  model?: string;
++  category?: string;
++}
++
++export interface AnalyzeAndSaveResult {
++  articleId: string;
++  fromCache: boolean;
++  analyzedAt: string;
+ }
+ 
+ const INITIAL_PROGRESS: AnalyzeProgress = { stage: "要約", done: 0, total: 3 };
+ 
++const INITIAL_STATE: AnalyzeState = {
++  data: null,
++  fromCache: false,
++  error: null,
++  busy: false,
++  progress: INITIAL_PROGRESS,
++  articleId: null,
++  analyzedAt: null,
++};
++
+ export function useAnalyze() {
+-  const [state, setState] = useState<AnalyzeState>({
+-    data: null,
+-    fromCache: false,
+-    error: null,
+-    busy: false,
+-    progress: INITIAL_PROGRESS,
+-  });
++  const [state, setState] = useState<AnalyzeState>(INITIAL_STATE);
+   const controllerRef = useRef<AbortController | null>(null);
++  /** クライアント側の重複防止: dedupeKey→分析結果。同一キー再投入はfetchしない。 */
++  const dedupeRef = useRef(new Map<string, Overview>());
+ 
+   const cancel = useCallback(() => {
+     controllerRef.current?.abort();
+     controllerRef.current = null;
+   }, []);
+ 
+   const reset = useCallback(() => {
+     cancel();
+-    setState({
+-      data: null,
+-      fromCache: false,
+-      error: null,
+-      busy: false,
+-      progress: INITIAL_PROGRESS,
+-    });
++    setState(INITIAL_STATE);
+   }, [cancel]);
+ 
+-  const analyze = useCallback(
+-    async (text: string, opts?: { model?: string }): Promise<Overview | null> => {
++  const runAnalyze = useCallback(
++    async (
++      text: string,
++      opts?: { model?: string },
++    ): Promise<{ overview: Overview; fromCache: boolean } | null> => {
+       // 同時実行1: 処理中は新規受付しない
+       if (controllerRef.current) return null;
++      const model = opts?.model?.trim() ?? "";
++      // 同一ハッシュ＋同一モデルは再推論せずキャッシュ表示
++      const cached = dedupeRef.current.get(dedupeKey(text, model));
++      if (cached) {
++        setState({
++          data: cached,
++          fromCache: true,
++          error: null,
++          busy: false,
++          progress: { stage: "完了", done: 3, total: 3 },
++          articleId: null,
++          analyzedAt: new Date().toISOString(),
++        });
++        return { overview: cached, fromCache: true };
++      }
+       const controller = new AbortController();
+       controllerRef.current = controller;
+       setState({
+         data: null,
+         fromCache: false,
+         error: null,
+         busy: true,
+         progress: { stage: "要約", done: 0, total: 3 },
++        articleId: null,
++        analyzedAt: null,
+       });
+       try {
+         setState((s) => ({ ...s, progress: { stage: "要点", done: 1, total: 3 } }));
+         const res = await fetch("/api/analyze/overview", {
+           method: "POST",
+           headers: { "Content-Type": "application/json" },
+-          body: JSON.stringify({ text, ...(opts?.model ? { model: opts.model } : {}) }),
++          body: JSON.stringify({ text, ...(model !== "" ? { model } : {}) }),
+           signal: controller.signal,
+         });
+         const data = (await res.json().catch(() => null)) as
+           | (Overview & { fromCache?: unknown; message?: unknown })
+           | null;
+         if (!res.ok) {
+           const message =
+             data && typeof data.message === "string" && data.message !== ""
+               ? data.message
+               : "確認できない";
+@@ -90,39 +134,96 @@ export function useAnalyze() {
+           return null;
+         }
+         setState((s) => ({ ...s, progress: { stage: "背景", done: 2, total: 3 } }));
+         const overview = data as Overview & { fromCache?: unknown };
+         const result: Overview = {
+           summary: overview.summary,
+           points: overview.points,
+           background: overview.background,
+           provenance: overview.provenance,
+         };
++        const fromCache = overview.fromCache === true;
++        dedupeRef.current.set(dedupeKey(text, model), result);
++        const analyzedAt = new Date().toISOString();
+         setState({
+           data: result,
+-          fromCache: overview.fromCache === true,
++          fromCache,
+           error: null,
+           busy: false,
+           progress: { stage: "完了", done: 3, total: 3 },
++          articleId: null,
++          analyzedAt,
+         });
+-        return result;
++        return { overview: result, fromCache };
+       } catch (e) {
+         if (e instanceof DOMException && e.name === "AbortError") {
+           setState((s) => ({ ...s, busy: false }));
+           return null;
+         }
+         setState((s) => ({
+           ...s,
+           busy: false,
+           error: "確認できない",
+           progress: { stage: "完了", done: 3, total: 3 },
+         }));
+         return null;
+       } finally {
+         if (controllerRef.current === controller) controllerRef.current = null;
+       }
+     },
+     [],
+   );
+ 
+-  return { ...state, analyze, cancel, reset };
++  const analyze = useCallback(
++    async (text: string, opts?: { model?: string }): Promise<Overview | null> => {
++      const r = await runAnalyze(text, opts);
++      return r ? r.overview : null;
++    },
++    [runAnalyze],
++  );
++
++  /**
++   * 分析して保存する。公開日（publishedAt）・分析日（analyzedAt）・
++   * 保存日時（savedAt/updatedAt＝保存時）は分離して記録する。
++   * 失敗時（Ollama停止など）は投げずにnullを返し、state.errorに指定文言を残す。
++   * 偽の結果は作らない。
++   */
++  const analyzeAndSave = useCallback(
++    async (input: AnalyzeAndSaveInput): Promise<AnalyzeAndSaveResult | null> => {
++      const text = (input.text ?? "").trim();
++      if (text === "") {
++        setState((s) => ({ ...s, error: "確認できない" }));
++        return null;
++      }
++      const r = await runAnalyze(text, { model: input.model });
++      if (!r) return null;
++      const analyzedAt = new Date().toISOString();
++      const flat = text.replace(/\s+/g, " ").trim();
++      const title =
++        typeof input.title === "string" && input.title.trim() !== ""
++          ? input.title.trim()
++          : flat.slice(0, 80) || "無題の記事";
++      try {
++        const record = await saveArticle({
++          title,
++          site: input.site,
++          url: input.url,
++          publishedAt: input.publishedAt ?? null,
++          analyzedAt,
++          category: input.category,
++          excerpt: buildExcerpts(text),
++          summary: r.overview.summary,
++          points: [...r.overview.points],
++          background: r.overview.background,
++        });
++        setState((s) => ({ ...s, articleId: record.id, analyzedAt }));
++        return { articleId: record.id, fromCache: r.fromCache, analyzedAt };
++      } catch {
++        setState((s) => ({ ...s, error: "確認できない" }));
++        return null;
++      }
++    },
++    [runAnalyze],
++  );
++
++  return { ...state, analyze, analyzeAndSave, cancel, reset };
+ }
+diff --git a/lib/cache.ts b/lib/cache.ts
+index 0ba6aff..2ce22f8 100644
+--- a/lib/cache.ts
++++ b/lib/cache.ts
+@@ -1,36 +1,158 @@
+ /**
+- * 分析結果のインメモリキャッシュ（サーバー専用想定だがfetch/envなし）。
++ * 分析結果のインメモリキャッシュ＋記事重複防止ヘルパー。
++ * クライアント安全（node:crypto不使用。SHA-256は純TS実装＋TextEncoderのみ）。
+  * キー: 記事ハッシュ＋モデル＋promptVersion、TTL 24h。
+  */
+-import { createHash } from "node:crypto";
++
++/** 抜粋の既定値（全文は永続化しない。500字×最大3件）。 */
++export const EXCERPT_CHARS = 500;
++export const EXCERPT_COUNT = 3;
+ 
+ export const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+ 
+ interface Entry {
+   value: unknown;
+   expiresAt: number;
+ }
+ 
+ const store = new Map<string, Entry>();
+ 
++const SHA256_K = [
++  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
++  0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
++  0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
++  0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
++  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
++  0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
++  0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
++  0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
++  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
++  0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
++  0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
++];
++
++function rotr(x: number, n: number): number {
++  return (x >>> n) | (x << (32 - n));
++}
++
++/** UTF-8文字列のSHA-256 hex（node:crypto不要の純TS実装）。 */
++function sha256Hex(text: string): string {
++  const bytes = new TextEncoder().encode(text);
++  const bitLen = bytes.length * 8;
++  const paddedLen = Math.ceil((bytes.length + 1 + 8) / 64) * 64;
++  const padded = new Uint8Array(paddedLen);
++  padded.set(bytes);
++  padded[bytes.length] = 0x80;
++  const view = new DataView(padded.buffer);
++  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
++  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
++
++  let h0 = 0x6a09e667;
++  let h1 = 0xbb67ae85;
++  let h2 = 0x3c6ef372;
++  let h3 = 0xa54ff53a;
++  let h4 = 0x510e527f;
++  let h5 = 0x9b05688c;
++  let h6 = 0x1f83d9ab;
++  let h7 = 0x5be0cd19;
++  const w: number[] = new Array<number>(64);
++
++  for (let off = 0; off < paddedLen; off += 64) {
++    for (let i = 0; i < 16; i++) w[i] = view.getUint32(off + i * 4, false);
++    for (let i = 16; i < 64; i++) {
++      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
++      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
++      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
++    }
++    let a = h0;
++    let b = h1;
++    let c = h2;
++    let d = h3;
++    let e = h4;
++    let f = h5;
++    let g = h6;
++    let h = h7;
++    for (let i = 0; i < 64; i++) {
++      const s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
++      const ch = (e & f) ^ (~e & g);
++      const t1 = (h + s1 + ch + SHA256_K[i] + w[i]) | 0;
++      const s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
++      const maj = (a & b) ^ (a & c) ^ (b & c);
++      const t2 = (s0 + maj) | 0;
++      h = g;
++      g = f;
++      f = e;
++      e = (d + t1) | 0;
++      d = c;
++      c = b;
++      b = a;
++      a = (t1 + t2) | 0;
++    }
++    h0 = (h0 + a) | 0;
++    h1 = (h1 + b) | 0;
++    h2 = (h2 + c) | 0;
++    h3 = (h3 + d) | 0;
++    h4 = (h4 + e) | 0;
++    h5 = (h5 + f) | 0;
++    h6 = (h6 + g) | 0;
++    h7 = (h7 + h) | 0;
++  }
++  return [h0, h1, h2, h3, h4, h5, h6, h7]
++    .map((x) => (x >>> 0).toString(16).padStart(8, "0"))
++    .join("");
++}
++
+ /** 記事本文の正規化sha256ハッシュ（Task 7の重複防止でも再利用する）。 */
+ export function hashArticle(text: string): string {
+   const normalized = (text ?? "").replace(/\s+/g, " ").trim();
+-  return createHash("sha256").update(normalized, "utf8").digest("hex");
++  return sha256Hex(normalized);
+ }
+ 
+ /** キャッシュキー: hash＋model＋promptVersion。 */
+ export function cacheKey(hash: string, model: string, version: string): string {
+   return `${hash}:${model}:${version}`;
+ }
+ 
++/** モデル名の正規化（未指定・空白は空文字）。 */
++export function normalizeModel(model?: string): string {
++  return typeof model === "string" ? model.trim() : "";
++}
++
++/**
++ * クライアント側の重複防止キー: 同一ハッシュ＋同一モデルは同一キー。
++ * 同一キーで分析済みなら再推論せずキャッシュ表示する。
++ */
++export function dedupeKey(text: string, model?: string): string {
++  return `${hashArticle(text)}:${normalizeModel(model)}`;
++}
++
++/**
++ * 全文を持たずに抜粋（500字×最大3件）だけ作る。
++ * 保存時はこの抜粋＋要約のみを永続化する。
++ */
++export function buildExcerpts(
++  text: string,
++  chars: number = EXCERPT_CHARS,
++  count: number = EXCERPT_COUNT,
++): string[] {
++  const normalized = (text ?? "").replace(/\s+/g, " ").trim();
++  if (normalized === "") return [];
++  const excerpts: string[] = [];
++  for (let i = 0; i < count; i++) {
++    const part = normalized.slice(i * chars, (i + 1) * chars);
++    if (part === "") break;
++    excerpts.push(part);
++  }
++  return excerpts;
++}
++
+ export function cacheGet<T>(key: string): T | null {
+   const entry = store.get(key);
+   if (!entry) return null;
+   if (Date.now() > entry.expiresAt) {
+     store.delete(key);
+     return null;
+   }
+   return entry.value as T;
+ }
+ 
+diff --git a/tests/dedupe.test.ts b/tests/dedupe.test.ts
+new file mode 100644
+index 0000000..5aa99ff
+--- /dev/null
++++ b/tests/dedupe.test.ts
+@@ -0,0 +1,32 @@
++import { describe, it, expect } from "vitest";
++import { buildExcerpts, dedupeKey, hashArticle } from "../lib/cache";
++
++describe("dedupe", () => {
++  it("hashes the same article text to the same value", () => {
++    expect(hashArticle("同じ記事本文です")).toBe(hashArticle("同じ記事本文です"));
++  });
++
++  it("hashes different article text to different values", () => {
++    expect(hashArticle("記事Aの本文です")).not.toBe(hashArticle("記事Bの本文です"));
++  });
++
++  it("treats whitespace-only differences as the same article", () => {
++    expect(hashArticle("あいう  えお")).toBe(hashArticle("あいう えお\n"));
++  });
++
++  it("keys dedupe by hash and model", () => {
++    const text = "重複防止のための本文です";
++    expect(dedupeKey(text, "model-a")).toBe(dedupeKey(text, "model-a"));
++    expect(dedupeKey(text, "model-a")).not.toBe(dedupeKey(text, "model-b"));
++    expect(dedupeKey(text, "model-a")).not.toBe(dedupeKey(text + "追記", "model-a"));
++  });
++
++  it("builds excerpts without keeping the full text", () => {
++    const text = "あ".repeat(1200);
++    const excerpts = buildExcerpts(text);
++    expect(excerpts).toHaveLength(3);
++    expect(excerpts.join("")).toHaveLength(1200);
++    expect(excerpts.every((e) => e.length <= 500)).toBe(true);
++    expect(buildExcerpts("短い本文")).toEqual(["短い本文"]);
++  });
++});

@@ -6,6 +6,7 @@ import {
   OllamaChatError,
   resolveBaseUrl,
 } from "../../../../lib/ollama-server";
+import { withSlot } from "../../../../lib/mutex";
 
 interface ChatMessage {
   role: string;
@@ -23,7 +24,9 @@ interface ChatBody {
  * 汎用チャットプロキシ（Ollama `/api/chat` 準拠、stream:false）。
  * ブラウザは直接Ollamaを呼ばず、必ずこの経路を使う。
  * 通信は lib/ollama-server の共有ヘルパー chatOllama に集約する。
+ * AI同時実行1のため共有ミューテックス（lib/mutex）で直列化する。
  */
+const OLLAMA_TIMEOUT_MS = 120_000;
 export async function POST(request: Request) {
   let body: ChatBody;
   try {
@@ -44,13 +47,19 @@ export async function POST(request: Request) {
     return NextResponse.json({ message: "確認できない" }, { status: 400 });
   }
 
+  const messages = body.messages;
+
   try {
-    const data = await chatOllama({
-      baseUrl: body.baseUrl,
-      model,
-      messages: body.messages,
-      options: body.options,
-    });
+    const data = await withSlot(() =>
+      chatOllama({
+        baseUrl: body.baseUrl,
+        model,
+        messages,
+        options: body.options,
+        timeoutMs: OLLAMA_TIMEOUT_MS,
+        signal: request.signal,
+      }),
+    );
     return NextResponse.json(data);
   } catch (e) {
     if (e instanceof OllamaChatError) {

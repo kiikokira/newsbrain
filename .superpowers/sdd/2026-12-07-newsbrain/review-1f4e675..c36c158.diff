@@ -1,0 +1,665 @@
+# Review package: 1f4e675d5a6bb551005a0a74b249348ffec39501..c36c15892c6089446a8985a4f92163f6903b3e73
+
+## Commits
+c36c158 fix: theme toggle reachable on mobile header
+6676420 feat: scaffold newsbrain shell and nav
+
+## Files changed
+ .gitignore                   |   11 +
+ app/analyze/page.tsx         |   10 +
+ app/ask/page.tsx             |   10 +
+ app/coach/page.tsx           |   10 +
+ app/globals.css              |    7 +
+ app/layout.tsx               |   32 +
+ app/library/page.tsx         |   10 +
+ app/map/page.tsx             |   10 +
+ app/page.tsx                 |   13 +
+ app/review/page.tsx          |   10 +
+ app/settings/page.tsx        |   34 +
+ components/Sidebar.tsx       |  111 ++
+ components/ThemeProvider.tsx |   80 +
+ lib/env.ts                   |   25 +
+ next.config.mjs              |    6 +
+ package-lock.json            | 3429 ++++++++++++++++++++++++++++++++++++++++++
+ package.json                 |   30 +
+ postcss.config.mjs           |    8 +
+ tailwind.config.ts           |   12 +
+ tests/shell.test.ts          |   37 +
+ tsconfig.json                |   44 +
+ vitest.config.ts             |    6 +
+ 22 files changed, 3945 insertions(+)
+
+## Diff (excluding package-lock.json)
+diff --git a/.gitignore b/.gitignore
+new file mode 100644
+index 0000000..4e4fef2
+--- /dev/null
++++ b/.gitignore
+@@ -0,0 +1,11 @@
++# newsbrain / dependencies
++node_modules/
++.next/
++out/
++
++# build / debug
++*.tsbuildinfo
++next-env.d.ts
++
++# env
++.env*.local
+diff --git a/app/analyze/page.tsx b/app/analyze/page.tsx
+new file mode 100644
+index 0000000..c31dfb6
+--- /dev/null
++++ b/app/analyze/page.tsx
+@@ -0,0 +1,10 @@
++export default function AnalyzePage() {
++  return (
++    <section className="flex flex-col gap-4">
++      <h1 className="text-2xl font-bold">蛻・梵</h1>
++      <p className="text-slate-600 dark:text-slate-300">
++        繝九Η繝ｼ繧ｹ險倅ｺ九・URL繧・悽譁・ｒ蜈･蜉帙＠縺ｦ縲、I蛻・梵繧定｡後＞縺ｾ縺吶ょ・蜉帙ヵ繧ｩ繝ｼ繝縺ｯ莉雁ｾ後・繧ｿ繧ｹ繧ｯ縺ｧ霑ｽ蜉縺励∪縺吶・+      </p>
++    </section>
++  );
++}
+diff --git a/app/ask/page.tsx b/app/ask/page.tsx
+new file mode 100644
+index 0000000..5e3116f
+--- /dev/null
++++ b/app/ask/page.tsx
+@@ -0,0 +1,10 @@
++export default function AskPage() {
++  return (
++    <section className="flex flex-col gap-4">
++      <h1 className="text-2xl font-bold">雉ｪ蝠・/h1>
++      <p className="text-slate-600 dark:text-slate-300">
++        險倅ｺ九↓縺､縺・※縺ｮ雉ｪ蝠上↓AI縺檎ｭ斐∴縺ｾ縺吶りｳｪ蝠上ヵ繧ｩ繝ｼ繝縺ｯ莉雁ｾ後・繧ｿ繧ｹ繧ｯ縺ｧ霑ｽ蜉縺励∪縺吶・+      </p>
++    </section>
++  );
++}
+diff --git a/app/coach/page.tsx b/app/coach/page.tsx
+new file mode 100644
+index 0000000..46dd38a
+--- /dev/null
++++ b/app/coach/page.tsx
+@@ -0,0 +1,10 @@
++export default function CoachPage() {
++  return (
++    <section className="flex flex-col gap-4">
++      <h1 className="text-2xl font-bold">繧ｳ繝ｼ繝・/h1>
++      <p className="text-slate-600 dark:text-slate-300">
++        縺ゅ↑縺溘・蟄ｦ鄙偵↓蜷医ｏ縺帙◆蜉ｩ險繧偵％縺薙↓陦ｨ遉ｺ縺励∪縺吶ゅさ繝ｼ繝∵ｩ溯・縺ｯ莉雁ｾ後・繧ｿ繧ｹ繧ｯ縺ｧ霑ｽ蜉縺励∪縺吶・+      </p>
++    </section>
++  );
++}
+diff --git a/app/globals.css b/app/globals.css
+new file mode 100644
+index 0000000..51d712f
+--- /dev/null
++++ b/app/globals.css
+@@ -0,0 +1,7 @@
++@tailwind base;
++@tailwind components;
++@tailwind utilities;
++
++body {
++  @apply bg-slate-50 text-slate-900 antialiased dark:bg-slate-950 dark:text-slate-100;
++}
+diff --git a/app/layout.tsx b/app/layout.tsx
+new file mode 100644
+index 0000000..481c10a
+--- /dev/null
++++ b/app/layout.tsx
+@@ -0,0 +1,32 @@
++import type { Metadata } from "next";
++import type { ReactNode } from "react";
++import Sidebar from "../components/Sidebar";
++import { ThemeProvider, ThemeToggle } from "../components/ThemeProvider";
++import "./globals.css";
++
++export const metadata: Metadata = {
++  title: "NewsBrain",
++  description: "繝九Η繝ｼ繧ｹ繧定ｪｭ縺ｿ縲∫炊隗｣繧定ご縺ｦ繧句ｭｦ鄙偵い繝励Μ",
++};
++
++export default function RootLayout({ children }: { children: ReactNode }) {
++  return (
++    <html lang="ja" suppressHydrationWarning>
++      <body>
++        <ThemeProvider>
++          <div className="flex min-h-screen flex-col md:flex-row">
++            <Sidebar />
++            <div className="flex min-w-0 flex-1 flex-col">
++              <header className="hidden items-center justify-end border-b border-slate-200 px-6 py-3 md:flex dark:border-slate-800">
++                <ThemeToggle />
++              </header>
++              <main className="mx-auto w-full max-w-3xl flex-1 px-4 py-8 md:px-6">
++                {children}
++              </main>
++            </div>
++          </div>
++        </ThemeProvider>
++      </body>
++    </html>
++  );
++}
+diff --git a/app/library/page.tsx b/app/library/page.tsx
+new file mode 100644
+index 0000000..fe8931c
+--- /dev/null
++++ b/app/library/page.tsx
+@@ -0,0 +1,10 @@
++export default function LibraryPage() {
++  return (
++    <section className="flex flex-col gap-4">
++      <h1 className="text-2xl font-bold">繝ｩ繧､繝悶Λ繝ｪ</h1>
++      <p className="text-slate-600 dark:text-slate-300">
++        菫晏ｭ倥＠縺溯ｨ倅ｺ九・荳隕ｧ繧偵％縺薙↓陦ｨ遉ｺ縺励∪縺吶ゆｿ晏ｭ俶ｩ溯・縺ｯ莉雁ｾ後・繧ｿ繧ｹ繧ｯ縺ｧ霑ｽ蜉縺励∪縺吶・+      </p>
++    </section>
++  );
++}
+diff --git a/app/map/page.tsx b/app/map/page.tsx
+new file mode 100644
+index 0000000..02c11c9
+--- /dev/null
++++ b/app/map/page.tsx
+@@ -0,0 +1,10 @@
++export default function MapPage() {
++  return (
++    <section className="flex flex-col gap-4">
++      <h1 className="text-2xl font-bold">繝槭ャ繝・/h1>
++      <p className="text-slate-600 dark:text-slate-300">
++        蟄ｦ鄙偵・縺､縺ｪ縺後ｊ繧貞慍蝗ｳ縺ｨ縺励※陦ｨ遉ｺ縺励∪縺吶り｡ｨ遉ｺ讖溯・縺ｯ莉雁ｾ後・繧ｿ繧ｹ繧ｯ縺ｧ霑ｽ蜉縺励∪縺吶・+      </p>
++    </section>
++  );
++}
+diff --git a/app/page.tsx b/app/page.tsx
+new file mode 100644
+index 0000000..8cc235a
+--- /dev/null
++++ b/app/page.tsx
+@@ -0,0 +1,13 @@
++export default function HomePage() {
++  return (
++    <section className="flex flex-col gap-4">
++      <h1 className="text-2xl font-bold">繝帙・繝</h1>
++      <p className="text-slate-600 dark:text-slate-300">
++        NewsBrain縺ｸ繧医≧縺薙◎縲ゅル繝･繝ｼ繧ｹ繧定ｪｭ縺ｿ縲∫炊隗｣繧定ご縺ｦ繧句ｭｦ鄙偵い繝励Μ縺ｧ縺吶・+      </p>
++      <p className="text-slate-600 dark:text-slate-300">
++        蟾ｦ縺ｮ繝｡繝九Η繝ｼ縺九ｉ縲悟・譫舌阪後Λ繧､繝悶Λ繝ｪ縲阪後・繝・・縲阪悟ｾｩ鄙偵阪後さ繝ｼ繝√阪瑚ｳｪ蝠上阪ｒ髢九￠縺ｾ縺吶・+      </p>
++    </section>
++  );
++}
+diff --git a/app/review/page.tsx b/app/review/page.tsx
+new file mode 100644
+index 0000000..1c4256c
+--- /dev/null
++++ b/app/review/page.tsx
+@@ -0,0 +1,10 @@
++export default function ReviewPage() {
++  return (
++    <section className="flex flex-col gap-4">
++      <h1 className="text-2xl font-bold">蠕ｩ鄙・/h1>
++      <p className="text-slate-600 dark:text-slate-300">
++        莉頑律縺ｮ蠕ｩ鄙偵き繝ｼ繝峨ｒ縺薙％縺ｫ陦ｨ遉ｺ縺励∪縺吶ょｾｩ鄙呈ｩ溯・縺ｯ莉雁ｾ後・繧ｿ繧ｹ繧ｯ縺ｧ霑ｽ蜉縺励∪縺吶・+      </p>
++    </section>
++  );
++}
+diff --git a/app/settings/page.tsx b/app/settings/page.tsx
+new file mode 100644
+index 0000000..6989212
+--- /dev/null
++++ b/app/settings/page.tsx
+@@ -0,0 +1,34 @@
++import { getEnv } from "../../lib/env";
++
++export default function SettingsPage() {
++  const env = getEnv();
++  return (
++    <section className="flex flex-col gap-4">
++      <h1 className="text-2xl font-bold">險ｭ螳・/h1>
++      <p className="text-slate-600 dark:text-slate-300">
++        Ollama縺ｸ縺ｮ謗･邯夊ｨｭ螳壹ｒ螟画峩縺ｧ縺阪∪縺吶ゆｿ晏ｭ倥・莉慕ｵ・∩縺ｯ莉雁ｾ後・繧ｿ繧ｹ繧ｯ縺ｧ霑ｽ蜉縺励∪縺吶・+      </p>
++      <form className="flex flex-col gap-4">
++        <label className="flex flex-col gap-1 text-sm">
++          <span className="font-medium">謗･邯壼・URL・・LLAMA_BASE_URL・・/span>
++          <input
++            name="ollamaBaseUrl"
++            defaultValue={env.ollamaBaseUrl}
++            className="rounded-lg border border-slate-300 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-900"
++          />
++        </label>
++        <label className="flex flex-col gap-1 text-sm">
++          <span className="font-medium">繝｢繝・Ν蜷搾ｼ・LLAMA_MODEL・・/span>
++          <input
++            name="ollamaModel"
++            defaultValue={env.ollamaModel}
++            className="rounded-lg border border-slate-300 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-900"
++          />
++        </label>
++        <p className="text-xs text-slate-500 dark:text-slate-400">
++          迴ｾ蝨ｨ縺ｮ譌｢螳壼､: {env.ollamaBaseUrl} / {env.ollamaModel}
++        </p>
++      </form>
++    </section>
++  );
++}
+diff --git a/components/Sidebar.tsx b/components/Sidebar.tsx
+new file mode 100644
+index 0000000..95e3af9
+--- /dev/null
++++ b/components/Sidebar.tsx
+@@ -0,0 +1,111 @@
++"use client";
++
++import { useState } from "react";
++import Link from "next/link";
++import { usePathname } from "next/navigation";
++import {
++  FileSearch,
++  GraduationCap,
++  History,
++  Home,
++  Library,
++  Map,
++  Menu,
++  MessageCircleQuestion,
++  Settings,
++  X,
++  type LucideIcon,
++} from "lucide-react";
++import { ThemeToggle } from "./ThemeProvider";
++
++export interface NavItem {
++  href: string;
++  label: string;
++  icon: LucideIcon;
++}
++
++export function getAppNav(): NavItem[] {
++  return [
++    { href: "/", label: "繝帙・繝", icon: Home },
++    { href: "/analyze", label: "蛻・梵", icon: FileSearch },
++    { href: "/library", label: "繝ｩ繧､繝悶Λ繝ｪ", icon: Library },
++    { href: "/map", label: "繝槭ャ繝・, icon: Map },
++    { href: "/review", label: "蠕ｩ鄙・, icon: History },
++    { href: "/coach", label: "繧ｳ繝ｼ繝・, icon: GraduationCap },
++    { href: "/ask", label: "雉ｪ蝠・, icon: MessageCircleQuestion },
++    { href: "/settings", label: "險ｭ螳・, icon: Settings },
++  ];
++}
++
++function NavLinks({ onNavigate }: { onNavigate?: () => void }) {
++  const pathname = usePathname();
++  const nav = getAppNav();
++  return (
++    <nav aria-label="繧｢繝励Μ繝翫ン" className="flex flex-col gap-1">
++      {nav.map((item) => {
++        const Icon = item.icon;
++        const active =
++          item.href === "/" ? pathname === "/" : pathname.startsWith(item.href);
++        return (
++          <Link
++            key={item.href}
++            href={item.href}
++            onClick={onNavigate}
++            aria-current={active ? "page" : undefined}
++            className={`flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition ${
++              active
++                ? "bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900"
++                : "text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
++            }`}
++          >
++            <Icon size={18} aria-hidden />
++            <span>{item.label}</span>
++          </Link>
++        );
++      })}
++    </nav>
++  );
++}
++
++export default function Sidebar() {
++  const [open, setOpen] = useState(false);
++
++  return (
++    <>
++      <div className="sticky top-0 z-30 flex items-center justify-between border-b border-slate-200 bg-white/90 px-4 py-3 backdrop-blur md:hidden dark:border-slate-800 dark:bg-slate-950/90">
++        <span className="text-base font-bold">NewsBrain</span>
++        <div className="flex items-center gap-2">
++          <ThemeToggle />
++          <button
++            type="button"
++            onClick={() => setOpen((v) => !v)}
++            aria-label={open ? "繝｡繝九Η繝ｼ繧帝哩縺倥ｋ" : "繝｡繝九Η繝ｼ繧帝幕縺・}
++            aria-expanded={open}
++            className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 text-slate-700 dark:border-slate-700 dark:text-slate-200"
++          >
++            {open ? <X size={20} /> : <Menu size={20} />}
++          </button>
++        </div>
++      </div>
++
++      {open && (
++        <div className="fixed inset-0 z-40 md:hidden">
++          <div
++            className="absolute inset-0 bg-slate-900/50"
++            onClick={() => setOpen(false)}
++            aria-hidden
++          />
++          <div className="absolute left-0 top-0 h-full w-64 bg-white p-4 shadow-xl dark:bg-slate-950">
++            <div className="mb-4 text-base font-bold">NewsBrain</div>
++            <NavLinks onNavigate={() => setOpen(false)} />
++          </div>
++        </div>
++      )}
++
++      <aside className="hidden h-screen w-60 shrink-0 flex-col gap-4 border-r border-slate-200 bg-white p-4 md:flex dark:border-slate-800 dark:bg-slate-950">
++        <div className="px-1 text-lg font-bold">NewsBrain</div>
++        <NavLinks />
++      </aside>
++    </>
++  );
++}
+diff --git a/components/ThemeProvider.tsx b/components/ThemeProvider.tsx
+new file mode 100644
+index 0000000..561a0b6
+--- /dev/null
++++ b/components/ThemeProvider.tsx
+@@ -0,0 +1,80 @@
++"use client";
++
++import {
++  createContext,
++  useCallback,
++  useContext,
++  useEffect,
++  useState,
++  type ReactNode,
++} from "react";
++import { Moon, Sun } from "lucide-react";
++
++type Theme = "light" | "dark";
++
++interface ThemeContextValue {
++  theme: Theme;
++  toggleTheme: () => void;
++}
++
++const ThemeContext = createContext<ThemeContextValue>({
++  theme: "light",
++  toggleTheme: () => {},
++});
++
++const STORAGE_KEY = "newsbrain-theme";
++
++function initialTheme(): Theme {
++  if (typeof window === "undefined") return "light";
++  const saved = window.localStorage.getItem(STORAGE_KEY);
++  if (saved === "light" || saved === "dark") return saved;
++  return window.matchMedia("(prefers-color-scheme: dark)").matches
++    ? "dark"
++    : "light";
++}
++
++export function ThemeProvider({ children }: { children: ReactNode }) {
++  const [theme, setTheme] = useState<Theme>("light");
++  const [mounted, setMounted] = useState(false);
++
++  useEffect(() => {
++    setTheme(initialTheme());
++    setMounted(true);
++  }, []);
++
++  useEffect(() => {
++    if (!mounted) return;
++    const root = document.documentElement;
++    root.classList.toggle("dark", theme === "dark");
++    root.style.colorScheme = theme;
++    window.localStorage.setItem(STORAGE_KEY, theme);
++  }, [theme, mounted]);
++
++  const toggleTheme = useCallback(() => {
++    setTheme((t) => (t === "dark" ? "light" : "dark"));
++  }, []);
++
++  return (
++    <ThemeContext.Provider value={{ theme, toggleTheme }}>
++      {children}
++    </ThemeContext.Provider>
++  );
++}
++
++export function useTheme(): ThemeContextValue {
++  return useContext(ThemeContext);
++}
++
++export function ThemeToggle() {
++  const { theme, toggleTheme } = useTheme();
++  return (
++    <button
++      type="button"
++      onClick={toggleTheme}
++      aria-label={theme === "dark" ? "繝ｩ繧､繝医Δ繝ｼ繝峨↓蛻・崛" : "繝繝ｼ繧ｯ繝｢繝ｼ繝峨↓蛻・崛"}
++      className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 text-slate-600 transition hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
++    >
++      {theme === "dark" ? <Sun size={18} /> : <Moon size={18} />}
++    </button>
++  );
++}
+diff --git a/lib/env.ts b/lib/env.ts
+new file mode 100644
+index 0000000..d9dc415
+--- /dev/null
++++ b/lib/env.ts
+@@ -0,0 +1,25 @@
++export interface AppEnv {
++  ollamaBaseUrl: string;
++  ollamaModel: string;
++  contextLen: number;
++}
++
++const DEFAULT_BASE_URL = "http://127.0.0.1:11434";
++const DEFAULT_MODEL = "qwen3.5:4b";
++const DEFAULT_CONTEXT_LEN = 8192;
++
++export function getEnv(): AppEnv {
++  const ollamaBaseUrl =
++    process.env.OLLAMA_BASE_URL ??
++    process.env.NEXT_PUBLIC_OLLAMA_BASE_URL ??
++    DEFAULT_BASE_URL;
++  const ollamaModel =
++    process.env.OLLAMA_MODEL ??
++    process.env.NEXT_PUBLIC_OLLAMA_MODEL ??
++    DEFAULT_MODEL;
++  const raw = process.env.CONTEXT_LEN ?? process.env.NEXT_PUBLIC_CONTEXT_LEN;
++  const parsed = raw ? Number.parseInt(raw, 10) : NaN;
++  const contextLen =
++    Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_CONTEXT_LEN;
++  return { ollamaBaseUrl, ollamaModel, contextLen };
++}
+diff --git a/next.config.mjs b/next.config.mjs
+new file mode 100644
+index 0000000..d5456a1
+--- /dev/null
++++ b/next.config.mjs
+@@ -0,0 +1,6 @@
++/** @type {import('next').NextConfig} */
++const nextConfig = {
++  reactStrictMode: true,
++};
++
++export default nextConfig;
+diff --git a/package.json b/package.json
+new file mode 100644
+index 0000000..1f828f7
+--- /dev/null
++++ b/package.json
+@@ -0,0 +1,30 @@
++{
++  "name": "newsbrain",
++  "version": "0.1.0",
++  "private": true,
++  "scripts": {
++    "dev": "next dev",
++    "build": "next build",
++    "start": "next start",
++    "lint": "next lint",
++    "test": "vitest run",
++    "typecheck": "tsc --noEmit"
++  },
++  "dependencies": {
++    "lucide-react": "1.88.0",
++    "next": "16.5.0",
++    "react": "19.3.1",
++    "react-dom": "19.3.1"
++  },
++  "devDependencies": {
++    "@types/node": "^22.10.0",
++    "@types/react": "^19.0.0",
++    "@types/react-dom": "^19.0.0",
++    "@vitejs/plugin-react": "^6.3.1",
++    "autoprefixer": "^10.4.20",
++    "postcss": "^8.4.49",
++    "tailwindcss": "^3.4.17",
++    "typescript": "^5.7.0",
++    "vitest": "^5.1.2"
++  }
++}
+diff --git a/postcss.config.mjs b/postcss.config.mjs
+new file mode 100644
+index 0000000..a982c64
+--- /dev/null
++++ b/postcss.config.mjs
+@@ -0,0 +1,8 @@
++const config = {
++  plugins: {
++    tailwindcss: {},
++    autoprefixer: {},
++  },
++};
++
++export default config;
+diff --git a/tailwind.config.ts b/tailwind.config.ts
+new file mode 100644
+index 0000000..b9f08a1
+--- /dev/null
++++ b/tailwind.config.ts
+@@ -0,0 +1,12 @@
++import type { Config } from "tailwindcss";
++
++const config: Config = {
++  darkMode: "class",
++  content: ["./app/**/*.{ts,tsx}", "./components/**/*.{ts,tsx}"],
++  theme: {
++    extend: {},
++  },
++  plugins: [],
++};
++
++export default config;
+diff --git a/tests/shell.test.ts b/tests/shell.test.ts
+new file mode 100644
+index 0000000..e05cba3
+--- /dev/null
++++ b/tests/shell.test.ts
+@@ -0,0 +1,37 @@
++import { describe, expect, it } from "vitest";
++import { getAppNav } from "../components/Sidebar";
++import { getEnv } from "../lib/env";
++
++describe("shell nav", () => {
++  it("8繝壹・繧ｸ縺ｮhref繧帝・ｺ上←縺翫ｊ縺ｫ霑斐☆", () => {
++    const hrefs = getAppNav().map((n) => n.href);
++    expect(hrefs).toEqual([
++      "/",
++      "/analyze",
++      "/library",
++      "/map",
++      "/review",
++      "/coach",
++      "/ask",
++      "/settings",
++    ]);
++  });
++
++  it("蜷・リ繝馴・岼縺ｫlabel縺ｨicon縺後≠繧・, () => {
++    for (const item of getAppNav()) {
++      expect(typeof item.label).toBe("string");
++      expect(item.label.length).toBeGreaterThan(0);
++      expect(item.icon).toBeDefined();
++    }
++  });
++});
++
++describe("env defaults", () => {
++  it("譌｢螳壹・Ollama謗･邯壽ュ蝣ｱ繧定ｿ斐☆", () => {
++    const env = getEnv();
++    expect(env.ollamaBaseUrl).toBe("http://127.0.0.1:11434");
++    expect(env.ollamaModel).toBe("qwen3.5:4b");
++    expect(typeof env.contextLen).toBe("number");
++    expect(env.contextLen).toBeGreaterThan(0);
++  });
++});
+diff --git a/tsconfig.json b/tsconfig.json
+new file mode 100644
+index 0000000..afa5af8
+--- /dev/null
++++ b/tsconfig.json
+@@ -0,0 +1,44 @@
++{
++  "compilerOptions": {
++    "lib": [
++      "dom",
++      "dom.iterable",
++      "esnext"
++    ],
++    "allowJs": true,
++    "skipLibCheck": true,
++    "strict": true,
++    "noEmit": true,
++    "esModuleInterop": true,
++    "module": "esnext",
++    "moduleResolution": "bundler",
++    "resolveJsonModule": true,
++    "isolatedModules": true,
++    "jsx": "react-jsx",
++    "incremental": true,
++    "plugins": [
++      {
++        "name": "next"
++      }
++    ],
++    "paths": {
++      "@/*": [
++        "./*"
++      ]
++    },
++    "types": [
++      "node"
++    ],
++    "target": "ES2017"
++  },
++  "include": [
++    "next-env.d.ts",
++    "**/*.ts",
++    "**/*.tsx",
++    ".next/types/**/*.ts",
++    ".next/dev/types/**/*.ts"
++  ],
++  "exclude": [
++    "node_modules"
++  ]
++}
+diff --git a/vitest.config.ts b/vitest.config.ts
+new file mode 100644
+index 0000000..67dfcb4
+--- /dev/null
++++ b/vitest.config.ts
+@@ -0,0 +1,6 @@
++import { defineConfig } from "vitest/config";
++import react from "@vitejs/plugin-react";
++
++export default defineConfig({
++  plugins: [react()],
++});

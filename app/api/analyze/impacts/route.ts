@@ -14,6 +14,7 @@ import {
   resolveBaseUrl,
   type ChatOllamaMessage,
 } from "../../../../lib/ollama-server";
+import { withSlot } from "../../../../lib/mutex";
 import { chunkText, pickPrimaryChunks } from "../../../../lib/chunk";
 import { cacheGet, cacheKey, cacheSet, hashArticle } from "../../../../lib/cache";
 import {
@@ -37,22 +38,6 @@ interface StageCall {
   model: string;
   contextLen: number;
   signal: AbortSignal;
-}
-
-/** AI同時実行1のためのサーバー内ミューテックス。 */
-let tail: Promise<void> = Promise.resolve();
-async function withSlot<T>(fn: () => Promise<T>): Promise<T> {
-  const prev = tail;
-  let release!: () => void;
-  tail = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  await prev;
-  try {
-    return await fn();
-  } finally {
-    release();
-  }
 }
 
 /** 入力文字数の上限: contextから出力分を差し引いた概算（日本語2字≒1token）。 */

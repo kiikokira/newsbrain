@@ -14,6 +14,7 @@ import {
   OllamaChatError,
   resolveBaseUrl,
 } from "../../../../lib/ollama-server";
+import { withSlot } from "../../../../lib/mutex";
 import {
   GRADE_PROMPT_VERSION,
   STAGE_RETRY_SUFFIX,
@@ -164,24 +165,25 @@ export async function POST(request: Request) {
   }
 
   try {
-    let graded: Grade;
-    try {
-      graded = await chatOnce([]);
-    } catch {
-      const retry = await chatOllama({
-        baseUrl: base,
-        model,
-        messages: [
-          ...messages,
-          { role: "user", content: STAGE_RETRY_SUFFIX },
-        ],
-        format: "json",
-        options: { num_ctx: env.contextLen, num_predict: NUM_PREDICT },
-        timeoutMs: OLLAMA_TIMEOUT_MS,
-        signal: request.signal,
-      });
-      graded = GradeSchema.parse(extractJson(extractContent(retry)));
-    }
+    const graded = await withSlot(async (): Promise<Grade> => {
+      try {
+        return await chatOnce([]);
+      } catch {
+        const retry = await chatOllama({
+          baseUrl: base,
+          model,
+          messages: [
+            ...messages,
+            { role: "user", content: STAGE_RETRY_SUFFIX },
+          ],
+          format: "json",
+          options: { num_ctx: env.contextLen, num_predict: NUM_PREDICT },
+          timeoutMs: OLLAMA_TIMEOUT_MS,
+          signal: request.signal,
+        });
+        return GradeSchema.parse(extractJson(extractContent(retry)));
+      }
+    });
     cacheSetGrade(key, graded);
     return NextResponse.json({
       ...graded,

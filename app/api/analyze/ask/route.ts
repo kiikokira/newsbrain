@@ -13,6 +13,7 @@ import {
   OllamaChatError,
   resolveBaseUrl,
 } from "../../../../lib/ollama-server";
+import { withSlot } from "../../../../lib/mutex";
 import {
   ASK_PROMPT_VERSION,
   STAGE_RETRY_SUFFIX,
@@ -165,14 +166,15 @@ export async function POST(request: Request) {
   }
 
   try {
-    let answer: string;
-    try {
-      answer = await chatOnce([]);
-    } catch {
-      answer = await chatOnce([
-        { role: "user", content: STAGE_RETRY_SUFFIX },
-      ]);
-    }
+    const answer = await withSlot(async (): Promise<string> => {
+      try {
+        return await chatOnce([]);
+      } catch {
+        return await chatOnce([
+          { role: "user", content: STAGE_RETRY_SUFFIX },
+        ]);
+      }
+    });
     const value = { answer: answer.slice(0, 2000), usedIds };
     cacheSetAsk(key, value);
     return NextResponse.json({ ...value, fromCache: false });
