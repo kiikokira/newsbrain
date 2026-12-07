@@ -1,12 +1,23 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+// @vitest-environment jsdom
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import React, { act } from "react";
+import { createRoot } from "react-dom/client";
 import { QuizSchema } from "../lib/schemas";
 import {
   QUIZ_SOURCE_LIMIT,
   buildQuizSourceText,
   toQuizRecords,
   fetchAndSaveQuizzes,
+  useAnalyze,
 } from "../hooks/useAnalyze";
 import { db } from "../lib/db";
+import { saveArticle } from "../lib/repo/articles";
+
+vi.mock("../lib/repo/articles", () => ({
+  saveArticle: vi.fn(),
+}));
+
+(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const overview = {
   summary: "【事実】要約文である。",
@@ -39,13 +50,48 @@ const validQuizPayload = {
   ],
 };
 
-describe("quiz autosave shape", () => {
-  it("keeps articleId even when quiz fails", () => {
-    expect({ articleId: "a1", quizCount: 0 }).toMatchObject({
-      articleId: expect.any(String),
-    });
-  });
+/** Dexieトランザクションを素通しにする（IndexedDBなしでbulkPutモックを使うため）。 */
+function mockTransactionPassthrough(): void {
+  vi.spyOn(db, "transaction").mockImplementation((async (...args: unknown[]): Promise<unknown> => {
+    const fn = args[args.length - 1] as () => Promise<unknown>;
+    return await fn();
+  }) as never);
+}
 
+type AnalyzeHook = ReturnType<typeof useAnalyze>;
+
+interface MountedHook {
+  readonly current: AnalyzeHook;
+  unmount(): Promise<void>;
+}
+
+async function mountAnalyzeHook(): Promise<MountedHook> {
+  const ref: { current: AnalyzeHook | null } = { current: null };
+  function Probe(): null {
+    ref.current = useAnalyze();
+    return null;
+  }
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  await act(async () => {
+    root.render(React.createElement(Probe));
+  });
+  return {
+    get current(): AnalyzeHook {
+      if (ref.current === null) throw new Error("hook not mounted");
+      return ref.current;
+    },
+    unmount: async (): Promise<void> => {
+      await act(async () => {
+        root.unmount();
+      });
+      container.remove();
+    },
+  };
+}
+
+describe("quiz autosave shape", () => {
   it("caps quiz source text at 3000 chars from final summary/points/background", () => {
     expect(QUIZ_SOURCE_LIMIT).toBe(3000);
     const text = buildQuizSourceText({
@@ -111,6 +157,11 @@ describe("quiz autosave shape", () => {
 describe("fetchAndSaveQuizzes", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    mockTransactionPassthrough();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
   });
 
   it("calls /api/analyze/quiz once and bulkPuts quizzes + learnEvents", async () => {
@@ -149,5 +200,120 @@ describe("fetchAndSaveQuizzes", () => {
     // 失敗時は問題だけ残さず記事温存のため書き込まない
     expect(quizPut).not.toHaveBeenCalled();
     vi.unstubAllGlobals();
+  });
+});
+
+describe("analyzeAndSave integration (article preservation)", () => {
+  let hook: MountedHook;
+
+  beforeEach(async () => {
+    vi.restoreAllMocks();
+    mockTransactionPassthrough();
+    vi.spyOn(db.quizzes, "bulkPut").mockResolvedValue(undefined as never);
+    vi.spyOn(db.learnEvents, "bulkPut").mockResolvedValue(undefined as never);
+    // 関連提案のfire-and-forgetは空振りにする（IndexedDB実体なし）。
+    vi.spyOn(db.articles, "toArray").mockResolvedValue([]);
+    vi.mocked(saveArticle).mockResolvedValue({ id: "a-test" } as never);
+    hook = await mountAnalyzeHook();
+  });
+
+  afterEach(async () => {
+    await hook.unmount();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  function stubOverviewAndQuiz(quizRes: Response): void {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: unknown) => {
+        const u = String(url);
+        if (u.includes("/api/analyze/overview")) {
+          return new Response(JSON.stringify({ ...overview, fromCache: false }), { status: 200 });
+        }
+        if (u.includes("/api/analyze/quiz")) return quizRes;
+        throw new Error(`unexpected fetch: ${u}`);
+      }),
+    );
+  }
+
+  it("quiz-200 → quizCount 3 + article kept", async () => {
+    stubOverviewAndQuiz(new Response(JSON.stringify(validQuizPayload), { status: 200 }));
+    const quizPut = vi.mocked(db.quizzes.bulkPut);
+    const eventPut = vi.mocked(db.learnEvents.bulkPut);
+
+    let result: { articleId: string; quizCount: number } | null = null;
+    await act(async () => {
+      result = await hook.current.analyzeAndSave({ text: "短いテスト記事本文である。" });
+    });
+
+    expect(result).toMatchObject({ articleId: "a-test", quizCount: 3 });
+    // 記事保存は残る
+    expect(saveArticle).toHaveBeenCalledTimes(1);
+    expect(quizPut).toHaveBeenCalledTimes(1);
+    expect(eventPut).toHaveBeenCalledTimes(1);
+    expect(quizPut.mock.calls[0][0]).toHaveLength(3);
+    expect(hook.current.quizError).toBeNull();
+    expect(hook.current.error).toBeNull();
+    expect(hook.current.busy).toBe(false);
+  });
+
+  it("quiz-502 → quizCount 0 + article kept + quiz-specific error", async () => {
+    stubOverviewAndQuiz(
+      new Response(JSON.stringify({ message: "確認できない" }), { status: 502 }),
+    );
+    const quizPut = vi.mocked(db.quizzes.bulkPut);
+    const eventPut = vi.mocked(db.learnEvents.bulkPut);
+
+    let result: { articleId: string; quizCount: number } | null = null;
+    await act(async () => {
+      result = await hook.current.analyzeAndSave({ text: "短いテスト記事本文である。" });
+    });
+
+    // 記事は残り、問題だけ0件になる
+    expect(result).toMatchObject({ articleId: "a-test", quizCount: 0 });
+    expect(saveArticle).toHaveBeenCalledTimes(1);
+    expect(quizPut).not.toHaveBeenCalled();
+    expect(eventPut).not.toHaveBeenCalled();
+    // 問題用エラーは記事エラーと分離される
+    expect(hook.current.quizError).toBe("記事は保存しましたが、問題の生成に失敗しました");
+    expect(hook.current.error).toBeNull();
+    expect(hook.current.busy).toBe(false);
+  });
+
+  it("same text resaved skips quiz regeneration (no duplication)", async () => {
+    const fetchMock = vi.fn(async (url: unknown) => {
+      const u = String(url);
+      if (u.includes("/api/analyze/overview")) {
+        return new Response(JSON.stringify({ ...overview, fromCache: false }), { status: 200 });
+      }
+      if (u.includes("/api/analyze/quiz")) {
+        return new Response(JSON.stringify(validQuizPayload), { status: 200 });
+      }
+      throw new Error(`unexpected fetch: ${u}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    vi.mocked(saveArticle)
+      .mockResolvedValueOnce({ id: "a-1" } as never)
+      .mockResolvedValueOnce({ id: "a-2" } as never);
+
+    let first: { articleId: string; quizCount: number } | null = null;
+    let second: { articleId: string; quizCount: number } | null = null;
+    await act(async () => {
+      first = await hook.current.analyzeAndSave({ text: "同一本文の再保存テスト。" });
+    });
+    await act(async () => {
+      second = await hook.current.analyzeAndSave({ text: "同一本文の再保存テスト。" });
+    });
+
+    expect(first).toMatchObject({ articleId: "a-1", quizCount: 3 });
+    // 2回目はfromCacheのため生成を呼ばず重複を作らない
+    expect(second).toMatchObject({ articleId: "a-2", quizCount: 0 });
+    const quizCalls = fetchMock.mock.calls.filter(([u]) =>
+      String(u).includes("/api/analyze/quiz"),
+    );
+    expect(quizCalls).toHaveLength(1);
+    expect(saveArticle).toHaveBeenCalledTimes(2);
+    expect(hook.current.busy).toBe(false);
   });
 });

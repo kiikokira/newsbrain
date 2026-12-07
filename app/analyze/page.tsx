@@ -28,6 +28,7 @@ export default function AnalyzePage() {
     data,
     fromCache,
     error,
+    quizError,
     busy,
     progress,
     articleId,
@@ -45,6 +46,7 @@ export default function AnalyzePage() {
   const [fetching, setFetching] = useState(false);
   const [fetchError, setFetchError] = useState<string | null>(null);
   const [saved, setSaved] = useState<Article | null>(null);
+  const [quizCount, setQuizCount] = useState<number | null>(null);
   const [redisplayError, setRedisplayError] = useState<string | null>(null);
 
   async function handleFetch() {
@@ -96,6 +98,7 @@ export default function AnalyzePage() {
     const inputText = text.trim();
     if (inputText === "" || busy) return;
     setSaved(null);
+    setQuizCount(null);
     setRedisplayError(null);
     const result = await analyzeAndSave({
       text: inputText,
@@ -106,6 +109,7 @@ export default function AnalyzePage() {
       model: model.trim() !== "" ? model.trim() : undefined,
     });
     if (result) {
+      setQuizCount(result.quizCount);
       try {
         const record = await getArticle(result.articleId);
         setSaved(record);
@@ -133,6 +137,7 @@ export default function AnalyzePage() {
   function handleReset() {
     reset();
     setSaved(null);
+    setQuizCount(null);
     setRedisplayError(null);
   }
 
@@ -272,6 +277,18 @@ export default function AnalyzePage() {
       {error && (
         <p role="alert" className="text-sm text-red-600 dark:text-red-400">
           {error}
+        </p>
+      )}
+
+      {quizError && (
+        <p role="alert" className="text-sm text-red-600 dark:text-red-400">
+          {quizError}
+        </p>
+      )}
+
+      {quizCount !== null && quizCount > 0 && (
+        <p role="status" className="text-sm text-slate-600 dark:text-slate-300">
+          復習問題 {quizCount} 件を保存しました
         </p>
       )}
 

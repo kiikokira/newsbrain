@@ -28,6 +28,8 @@ export interface AnalyzeState {
   data: Overview | null;
   fromCache: boolean;
   error: string | null;
+  /** 問題生成だけ失敗したときの文言。記事自体は保存済み（errorとは分離）。 */
+  quizError: string | null;
   busy: boolean;
   progress: AnalyzeProgress;
   /** 保存済みなら記事ID（再表示用）。保存前はnull。 */
@@ -197,10 +199,11 @@ export function toQuizRecords(
 export async function fetchAndSaveQuizzes(
   articleId: string,
   overview: Overview,
-  opts?: { model?: string },
+  opts?: { model?: string; signal?: AbortSignal },
 ): Promise<number> {
   const source = buildQuizSourceText(overview);
   if (source.trim() === "") throw new Error("確認できない");
+  opts?.signal?.throwIfAborted();
   const model = opts?.model?.trim() ?? "";
   const res = await fetch("/api/analyze/quiz", {
     method: "POST",
@@ -209,6 +212,7 @@ export async function fetchAndSaveQuizzes(
       text: source,
       ...(model !== "" ? { model } : {}),
     }),
+    ...(opts?.signal ? { signal: opts.signal } : {}),
   });
   const data: unknown = await res.json().catch(() => null);
   if (!res.ok) {
@@ -222,8 +226,11 @@ export async function fetchAndSaveQuizzes(
   if (!parsed.success) throw new Error("確認できない");
   const { quizzes, events } = toQuizRecords(articleId, parsed.data);
   if (quizzes.length === 0) return 0;
-  await db.quizzes.bulkPut(quizzes);
-  await db.learnEvents.bulkPut(events);
+  // quizzes＋learnEventsは一体で書く（片方だけ残さない）。
+  await db.transaction("rw", [db.quizzes, db.learnEvents], async () => {
+    await db.quizzes.bulkPut(quizzes);
+    await db.learnEvents.bulkPut(events);
+  });
   return quizzes.length;
 }
 
@@ -231,6 +238,7 @@ const INITIAL_STATE: AnalyzeState = {
   data: null,
   fromCache: false,
   error: null,
+  quizError: null,
   busy: false,
   progress: INITIAL_PROGRESS,
   articleId: null,
@@ -274,6 +282,7 @@ export function useAnalyze() {
           data: cached,
           fromCache: true,
           error: null,
+          quizError: null,
           busy: false,
           progress: { stage: "完了", done: total, total },
           articleId: null,
@@ -287,6 +296,7 @@ export function useAnalyze() {
         data: null,
         fromCache: false,
         error: null,
+        quizError: null,
         busy: true,
         progress: { stage: "要約", done: 0, total },
         articleId: null,
@@ -344,6 +354,7 @@ export function useAnalyze() {
         setState({          data: result,
           fromCache,
           error: null,
+          quizError: null,
           busy: false,
           progress: { stage: "完了", done: total, total },
           articleId: null,
@@ -381,6 +392,7 @@ export function useAnalyze() {
    * 分析して保存する。公開日（publishedAt）・分析日（analyzedAt）・
    * 保存日時（savedAt/updatedAt＝保存時）は分離して記録する。
    * 失敗時（Ollama停止など）は投げずにnullを返し、state.errorに指定文言を残す。
+   * 問題生成だけ失敗した場合は記事を残し、state.quizErrorに問題用の文言を残す。
    * 偽の結果は作らない。
    */
   const analyzeAndSave = useCallback(
@@ -398,6 +410,20 @@ export function useAnalyze() {
         typeof input.title === "string" && input.title.trim() !== ""
           ? input.title.trim()
           : flat.slice(0, 80) || "無題の記事";
+      const baseTotal = isHierarchicalInput(text) ? 4 : 3;
+      const quizTotal = baseTotal + 1;
+      // runAnalyze終了時点でbusy:falseのため、記事＋問題フェーズは占有し直す。
+      // busy:true＋進捗「問題」でボタンを無効化し、キャンセルを有効にする。
+      // 成功・外側catchでbusyを落とす。内側の問題失敗では落とさない。
+      const saveController = new AbortController();
+      controllerRef.current = saveController;
+      setState((s) => ({
+        ...s,
+        busy: true,
+        error: null,
+        quizError: null,
+        progress: { stage: "問題", done: baseTotal, total: quizTotal },
+      }));
       try {
         const record = await saveArticle({
           title,
@@ -411,36 +437,63 @@ export function useAnalyze() {
           points: [...r.overview.points],
           background: r.overview.background,
         });
-        const baseTotal = isHierarchicalInput(text) ? 4 : 3;
-        const quizTotal = baseTotal + 1;
         setState((s) => ({
           ...s,
           articleId: record.id,
           analyzedAt,
-          progress: { stage: "問題", done: baseTotal, total: quizTotal },
         }));
         // 保存直後の問題自動生成は記事保存の後・関連提案の前。失敗しても記事は残す。
+        // 冪等方針: overviewがfromCache:true（同一ハッシュ＋同一モデルの再保存）は
+        // 既存の問題を再利用するため生成をスキップし、重複を作らない。
+        // 新規分析（fromCache:false）のときだけ生成する。
+        // 注意: キャッシュの存在自体ではなく、この分岐が重複生成を防ぐ。
         let quizCount = 0;
-        try {
-          quizCount = await fetchAndSaveQuizzes(record.id, r.overview, {
-            model: input.model,
-          });
-        } catch {
-          setState((s) => ({ ...s, error: "確認できない" }));
-          quizCount = 0;
+        let quizError: string | null = null;
+        if (!r.fromCache) {
+          try {
+            quizCount = await fetchAndSaveQuizzes(record.id, r.overview, {
+              model: input.model,
+              signal: saveController.signal,
+            });
+          } catch (e) {
+            if (e instanceof DOMException && e.name === "AbortError") {
+              // キャンセル時は記事を残し、問題なしで確定する（エラー表示しない）。
+              quizCount = 0;
+            } else {
+              quizError = "記事は保存しましたが、問題の生成に失敗しました";
+              quizCount = 0;
+            }
+          }
         }
         setState((s) => ({
           ...s,
+          busy: false,
           articleId: record.id,
           analyzedAt,
+          quizError,
           progress: { stage: "完了", done: quizTotal, total: quizTotal },
         }));
         // 保存直後の関連提案はfire-and-forget（失敗しても保存フローは壊さない）
         proposeRelationsFireAndForget(record.id, r.overview);
         return { articleId: record.id, fromCache: r.fromCache, analyzedAt, quizCount };
-      } catch {
-        setState((s) => ({ ...s, error: "確認できない" }));
+      } catch (e) {
+        if (e instanceof DOMException && e.name === "AbortError") {
+          setState((s) => ({
+            ...s,
+            busy: false,
+            progress: { stage: "完了", done: quizTotal, total: quizTotal },
+          }));
+          return null;
+        }
+        setState((s) => ({
+          ...s,
+          busy: false,
+          error: "確認できない",
+          progress: { stage: "完了", done: quizTotal, total: quizTotal },
+        }));
         return null;
+      } finally {
+        if (controllerRef.current === saveController) controllerRef.current = null;
       }
     },
     [runAnalyze],
