@@ -1,6 +1,11 @@
 import { NextResponse } from "next/server";
 import { getEnv } from "../../../../lib/env";
-import { assertLocalOllamaUrl, resolveBaseUrl } from "../../../../lib/ollama-server";
+import {
+  assertLocalOllamaUrl,
+  chatOllama,
+  OllamaChatError,
+  resolveBaseUrl,
+} from "../../../../lib/ollama-server";
 
 interface ChatMessage {
   role: string;
@@ -17,6 +22,7 @@ interface ChatBody {
 /**
  * 汎用チャットプロキシ（Ollama `/api/chat` 準拠、stream:false）。
  * ブラウザは直接Ollamaを呼ばず、必ずこの経路を使う。
+ * 通信は lib/ollama-server の共有ヘルパー chatOllama に集約する。
  */
 export async function POST(request: Request) {
   let body: ChatBody;
@@ -30,41 +36,26 @@ export async function POST(request: Request) {
     return NextResponse.json({ message: "確認できない" }, { status: 400 });
   }
 
-  const base = resolveBaseUrl(body.baseUrl);
+  const model = (body.model ?? "").trim() || getEnv().ollamaModel;
+
   try {
-    assertLocalOllamaUrl(base);
+    assertLocalOllamaUrl(resolveBaseUrl(body.baseUrl));
   } catch {
     return NextResponse.json({ message: "確認できない" }, { status: 400 });
   }
 
-  const model = (body.model ?? "").trim() || getEnv().ollamaModel;
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 120000);
   try {
-    const res = await fetch(`${base}/api/chat`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        model,
-        messages: body.messages,
-        stream: false,
-        ...(body.options ? { options: body.options } : {}),
-      }),
-      signal: controller.signal,
+    const data = await chatOllama({
+      baseUrl: body.baseUrl,
+      model,
+      messages: body.messages,
+      options: body.options,
     });
-    if (!res.ok) {
-      return NextResponse.json(
-        {
-          message:
-            "Ollamaに接続できません。Ollamaを起動してから、もう一度お試しください。",
-        },
-        { status: 502 },
-      );
-    }
-    const data: unknown = await res.json().catch(() => null);
     return NextResponse.json(data);
-  } catch {
+  } catch (e) {
+    if (e instanceof OllamaChatError) {
+      return NextResponse.json({ message: e.message }, { status: 502 });
+    }
     return NextResponse.json(
       {
         message:
@@ -72,7 +63,5 @@ export async function POST(request: Request) {
       },
       { status: 502 },
     );
-  } finally {
-    clearTimeout(timer);
   }
 }

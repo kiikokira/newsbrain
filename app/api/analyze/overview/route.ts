@@ -1,24 +1,36 @@
 /**
- * サーバー専用: 概要分析（要約・要点・背景）。
- * ブラウザから直接Ollamaを呼ばず、このrouteがOllamaへfetchする。
- * lib/ollama-server経由（resolveBaseUrl/assertLocalOllamaUrl）でのみ接続する。
+ * サーバー専用: 概要分析（要約→要点→背景の3段階・順次実行）。
+ * ブラウザから直接Ollamaを呼ばず、通信は lib/ollama-server の
+ * 共有ヘルパー chatOllama（Task 2のchat経路と共用）に集約する。
  * 同時実行1（サーバー内ミューテックス）、前方chunk優先、24hキャッシュ、
- * format:"json"＋検証＋再試行1回。AI不通時は指定文言のみで偽結果なし。
+ * 各段階は format:"json"＋Zod検証＋修復再試行1回。
+ * AI不通時は指定文言のみで偽結果なし。
  */
 import { NextResponse } from "next/server";
 import { getEnv } from "../../../../lib/env";
 import {
   assertLocalOllamaUrl,
+  chatOllama,
+  OllamaChatError,
   resolveBaseUrl,
+  type ChatOllamaMessage,
 } from "../../../../lib/ollama-server";
 import { chunkText, pickPrimaryChunks } from "../../../../lib/chunk";
 import { cacheGet, cacheKey, cacheSet, hashArticle } from "../../../../lib/cache";
 import {
-  OVERVIEW_RETRY_SUFFIX,
   PROMPT_VERSION,
-  buildOverviewMessages,
+  STAGE_RETRY_SUFFIX,
+  buildBackgroundMessages,
+  buildPointsMessages,
+  buildSummaryMessages,
 } from "../../../../lib/prompts";
-import { OverviewSchema, type Overview } from "../../../../lib/schemas";
+import {
+  BackgroundSchema,
+  OverviewSchema,
+  PointsSchema,
+  SummarySchema,
+  type Overview,
+} from "../../../../lib/schemas";
 
 export const OLLAMA_DOWN_MESSAGE =
   "Ollamaに接続できません。Ollamaを起動してから、もう一度お試しください。";
@@ -28,6 +40,19 @@ export const UNKNOWN_MESSAGE = "確認できない";
 
 const OLLAMA_TIMEOUT_MS = 120_000;
 const NUM_PREDICT = 1024;
+
+interface StageSchema<T> {
+  safeParse(value: unknown):
+    | { success: true; data: T }
+    | { success: false; error: unknown };
+}
+
+interface StageCall {
+  base: string;
+  model: string;
+  contextLen: number;
+  signal: AbortSignal;
+}
 
 /** AI同時実行1のためのサーバー内ミューテックス。 */
 let tail: Promise<void> = Promise.resolve();
@@ -45,11 +70,6 @@ async function withSlot<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
-interface ChatMessage {
-  role: string;
-  content: string;
-}
-
 /** 入力文字数の上限: contextから出力分を差し引いた概算（日本語2字≒1token）。 */
 export function inputBudgetChars(contextLen: number): number {
   return Math.max(1500, (contextLen - NUM_PREDICT - 500) * 2);
@@ -63,64 +83,60 @@ function extractJson(text: string): unknown {
   return JSON.parse(raw.slice(start, end + 1));
 }
 
-async function chatOnce(
-  base: string,
-  model: string,
-  messages: ChatMessage[],
-  contextLen: number,
-  signal: AbortSignal,
-): Promise<string> {
-  const controller = new AbortController();
-  const onAbort = () => controller.abort();
-  signal.addEventListener("abort", onAbort, { once: true });
-  const timer = setTimeout(() => controller.abort(), OLLAMA_TIMEOUT_MS);
-  try {
-    const res = await fetch(`${base}/api/chat`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        model,
-        messages,
-        stream: false,
-        format: "json",
-        options: { num_ctx: contextLen, num_predict: NUM_PREDICT },
-      }),
-      signal: controller.signal,
-    });
-    if (res.status === 404) {
-      const err = new Error(NO_MODEL_MESSAGE) as Error & { code?: string };
-      err.code = "NO_MODEL";
-      throw err;
-    }
-    if (!res.ok) throw new Error(OLLAMA_DOWN_MESSAGE);
-    const data = (await res.json().catch(() => null)) as {
-      message?: { content?: unknown };
-    } | null;
-    const content = data?.message?.content;
-    if (typeof content !== "string" || content.trim() === "") {
-      throw new Error("JSONとして読めませんでした");
-    }
-    return content;
-  } catch (e) {
-    if (e instanceof Error && (e as Error & { code?: string }).code === "NO_MODEL") throw e;
-    if (signal.aborted) throw new Error(OLLAMA_DOWN_MESSAGE);
-    if (e instanceof Error && (e.message === OLLAMA_DOWN_MESSAGE || e.message === NO_MODEL_MESSAGE)) {
-      throw e;
-    }
-    throw new Error(OLLAMA_DOWN_MESSAGE);
-  } finally {
-    clearTimeout(timer);
-    signal.removeEventListener("abort", onAbort);
+function extractContent(data: unknown): string {
+  const content = (data as { message?: { content?: unknown } } | null)?.message
+    ?.content;
+  if (typeof content !== "string" || content.trim() === "") {
+    throw new Error("JSONとして読めませんでした");
   }
+  return content;
 }
 
-function tryParseOverview(content: string): Overview | null {
+async function chatContent(
+  messages: ChatOllamaMessage[],
+  opts: StageCall,
+): Promise<string> {
+  const data = await chatOllama({
+    baseUrl: opts.base,
+    model: opts.model,
+    messages,
+    format: "json",
+    options: { num_ctx: opts.contextLen, num_predict: NUM_PREDICT },
+    timeoutMs: OLLAMA_TIMEOUT_MS,
+    signal: opts.signal,
+  });
+  return extractContent(data);
+}
+
+function tryParse<T>(schema: StageSchema<T>, content: string): T | null {
   try {
-    const parsed = OverviewSchema.safeParse(extractJson(content));
+    const parsed = schema.safeParse(extractJson(content));
     return parsed.success ? parsed.data : null;
   } catch {
     return null;
   }
+}
+
+/** 1段階を実行する。各段階はJSON検証し、崩れたら修復再試行1回のみ。 */
+async function runStage<T>(
+  schema: StageSchema<T>,
+  messages: ChatOllamaMessage[],
+  opts: StageCall,
+): Promise<T> {
+  const first = await chatContent(messages, opts);
+  const ok = tryParse(schema, first);
+  if (ok) return ok;
+  const second = await chatContent(
+    [
+      ...messages,
+      { role: "assistant", content: first },
+      { role: "user", content: STAGE_RETRY_SUFFIX },
+    ],
+    opts,
+  );
+  const ok2 = tryParse(schema, second);
+  if (ok2) return ok2;
+  throw new Error(UNKNOWN_MESSAGE);
 }
 
 export async function POST(request: Request) {
@@ -156,29 +172,45 @@ export async function POST(request: Request) {
 
   try {
     const result = await withSlot(async (): Promise<Overview> => {
-      const messages = buildOverviewMessages(primary);
-      const first = await chatOnce(base, model, messages, env.contextLen, request.signal);
-      const ok = tryParseOverview(first);
-      if (ok) return ok;
-      // JSON崩れは再試行1回のみ
-      const retryMessages: ChatMessage[] = [
-        ...messages,
-        { role: "assistant", content: first },
-        { role: "user", content: OVERVIEW_RETRY_SUFFIX },
-      ];
-      const second = await chatOnce(base, model, retryMessages, env.contextLen, request.signal);
-      const ok2 = tryParseOverview(second);
-      if (ok2) return ok2;
-      throw new Error(UNKNOWN_MESSAGE);
+      const opts: StageCall = {
+        base,
+        model,
+        contextLen: env.contextLen,
+        signal: request.signal,
+      };
+      // 段階1: 要約 → 段階2: 要点 → 段階3: 背景（順次実行）
+      const s1 = await runStage(SummarySchema, buildSummaryMessages(primary), opts);
+      const summary = s1.summary.slice(0, 800);
+      const s2 = await runStage(
+        PointsSchema,
+        buildPointsMessages(primary, summary),
+        opts,
+      );
+      const points = s2.points.map((p) => p.slice(0, 300));
+      const s3 = await runStage(
+        BackgroundSchema,
+        buildBackgroundMessages(primary, summary, points),
+        opts,
+      );
+      const merged = OverviewSchema.safeParse({
+        summary: s1.summary,
+        points: s2.points,
+        background: s3.background,
+        provenance: s2.provenance,
+      });
+      if (!merged.success) throw new Error(UNKNOWN_MESSAGE);
+      return merged.data;
     });
     cacheSet(key, result);
     return NextResponse.json({ ...result, fromCache: false });
   } catch (e) {
-    const message = e instanceof Error ? e.message : UNKNOWN_MESSAGE;
-    if (message === NO_MODEL_MESSAGE) {
+    if (e instanceof OllamaChatError) {
+      const message =
+        e.code === "NO_MODEL" ? NO_MODEL_MESSAGE : OLLAMA_DOWN_MESSAGE;
       return NextResponse.json({ message }, { status: 502 });
     }
-    if (message === OLLAMA_DOWN_MESSAGE) {
+    const message = e instanceof Error ? e.message : UNKNOWN_MESSAGE;
+    if (message === NO_MODEL_MESSAGE || message === OLLAMA_DOWN_MESSAGE) {
       return NextResponse.json({ message }, { status: 502 });
     }
     return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 502 });

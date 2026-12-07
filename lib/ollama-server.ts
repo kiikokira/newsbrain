@@ -73,3 +73,82 @@ export async function listModels(baseUrl?: string): Promise<string[]> {
   const result = await checkOllama(baseUrl);
   return result.ok ? result.models : [];
 }
+
+export interface ChatOllamaMessage {
+  role: string;
+  content: string;
+}
+
+export interface ChatOllamaArgs {
+  baseUrl?: string;
+  model: string;
+  messages: ChatOllamaMessage[];
+  /** `"json"` 指定時は Ollama の `format:"json"` でJSON出力を強制する。 */
+  format?: "json";
+  options?: Record<string, unknown>;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export type OllamaChatErrorCode = "DOWN" | "NO_MODEL";
+
+/** Ollamaチャット失敗を表す。DOWN=停止/不通、NO_MODEL=モデル未導入。 */
+export class OllamaChatError extends Error {
+  readonly code: OllamaChatErrorCode;
+  constructor(code: OllamaChatErrorCode, message: string) {
+    super(message);
+    this.name = "OllamaChatError";
+    this.code = code;
+  }
+}
+
+/**
+ * サーバー専用: Ollama `/api/chat`（stream:false）の共有ヘルパー。
+ * `POST /api/ollama/chat` と分析routesは直接fetchせず必ずこれを使う。
+ * 成功時は応答JSON全体を返し、失敗時は OllamaChatError を投げる。
+ */
+export async function chatOllama(args: ChatOllamaArgs): Promise<unknown> {
+  const base = resolveBaseUrl(args.baseUrl);
+  assertLocalOllamaUrl(base);
+  const timeoutMs = args.timeoutMs ?? 120000;
+  const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  args.signal?.addEventListener("abort", onAbort, { once: true });
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${base}/api/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: args.model,
+        messages: args.messages,
+        stream: false,
+        ...(args.format ? { format: args.format } : {}),
+        ...(args.options ? { options: args.options } : {}),
+      }),
+      signal: controller.signal,
+    });
+    if (res.status === 404) {
+      throw new OllamaChatError(
+        "NO_MODEL",
+        "AIモデルが見つかりません。Ollamaにモデルをインストールしてください。",
+      );
+    }
+    if (!res.ok) {
+      throw new OllamaChatError(
+        "DOWN",
+        "Ollamaに接続できません。Ollamaを起動してから、もう一度お試しください。",
+      );
+    }
+    return (await res.json().catch(() => null)) as unknown;
+  } catch (e) {
+    if (e instanceof OllamaChatError) throw e;
+    throw new OllamaChatError(
+      "DOWN",
+      "Ollamaに接続できません。Ollamaを起動してから、もう一度お試しください。",
+    );
+  } finally {
+    clearTimeout(timer);
+    args.signal?.removeEventListener("abort", onAbort);
+  }
+}
