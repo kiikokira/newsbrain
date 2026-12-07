@@ -164,6 +164,52 @@ export function buildQuizMessages(chunk: string): { role: string; content: strin
   ];
 }
 
+export const ASK_PROMPT_VERSION = "ask-v1";
+export const COACH_PROMPT_VERSION = "coach-v1";
+
+export const ASK_SYSTEM = [
+  BASE_RULES,
+  '出力スキーマ: {"answer":string}',
+  "- answer: 提供された【保存記事】だけを根拠に質問に答える。保存記事にない事項は含めない。根拠が足りない場合は「確認できない」と書き、分析画面で記事を追加するよう案内する。",
+  "- 外部検索や閲覧はできない。外部情報を知っているように振る舞わない。",
+  "- answerは500字以内で、利用した記事IDを文末に「利用記事: id1, id2」の形で付記する。",
+].join("\n");
+
+export const COACH_SYSTEM = [
+  BASE_RULES,
+  '出力スキーマ: {"suggestions":[string,string?,string?]}',
+  "- suggestions: 提供された【学習状況】と【保存記事】だけを根拠にした助言を1〜3件。各件は100字以内で具体的に書く。",
+  "- 保存記事にない事実や外部情報を助言の根拠にしない。状況が足りない場合は分析・復習への誘導を優先する。",
+].join("\n");
+
+/** 質問応答用のmessages配列を作る（保存記事の要約だけを文脈にする）。 */
+export function buildAskMessages(
+  question: string,
+  context: string,
+): { role: string; content: string }[] {
+  return [
+    { role: "system", content: ASK_SYSTEM },
+    {
+      role: "user",
+      content: `【質問】\n${question}\n\n【保存記事】\n${context}\n\n上記だけを根拠にスキーマ通りのJSONを出力してください。`,
+    },
+  ];
+}
+
+/** コーチ助言用のmessages配列を作る（学習状況＋保存記事の要約だけを文脈にする）。 */
+export function buildCoachMessages(
+  stats: string,
+  context: string,
+): { role: string; content: string }[] {
+  return [
+    { role: "system", content: COACH_SYSTEM },
+    {
+      role: "user",
+      content: `【学習状況】\n${stats}\n\n【保存記事】\n${context}\n\n上記だけを根拠にスキーマ通りのJSONを出力してください。`,
+    },
+  ];
+}
+
 export const GRADE_PROMPT_VERSION = "grade-v1";
 
 export const GRADE_SYSTEM = [
