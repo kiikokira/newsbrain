@@ -80,3 +80,87 @@ export const STAGE_RETRY_SUFFIX =
 
 /** 旧名エイリアス。 */
 export const OVERVIEW_RETRY_SUFFIX = STAGE_RETRY_SUFFIX;
+
+export const TERMS_PROMPT_VERSION = "terms-v1";
+export const IMPACTS_PROMPT_VERSION = "impacts-v1";
+export const OUTLOOK_PROMPT_VERSION = "outlook-v1";
+export const QUIZ_PROMPT_VERSION = "quiz-v1";
+
+export const TERMS_SYSTEM = [
+  BASE_RULES,
+  '出力スキーマ: {"term":string,"level":("初級"|"中級"|"上級"),"explanation":string}',
+  "- term: 指定された用語そのまま。",
+  "- level: 指定されたレベルそのまま（初級=中学生にも分かる平易さ、中級=高校〜大学生向け、上級=専門的な厳密さ）。",
+  "- explanation: 指定レベルの難しさで200〜400字の解説。「【事実】/【背景】/【推測】」のいずれかで始める。指定用語以外の用語解説は含めない。",
+].join("\n");
+
+export const IMPACTS_SYSTEM = [
+  BASE_RULES,
+  '出力スキーマ: {"impacts":[{"viewpoint":("社会"|"経済"|"技術"|"国際"|"日本"),"content":string}]}',
+  "- impacts: 社会/経済/技術/国際/日本の5視点のうち、記事と関係する視点だけを1件ずつ書く。無関係の視点は省略する。各contentは100〜300字で「【事実】/【背景】/【推測】」のいずれかで始める。",
+].join("\n");
+
+export const OUTLOOK_SYSTEM = [
+  BASE_RULES,
+  '出力スキーマ: {"facts":string[],"predictions":string[]}',
+  "- facts: 記事に書かれた確定事項・現状を1件以上。各件は「【事実】」で始める。",
+  "- predictions: 記事を根拠にした今後の展開の予測を1件以上。各件は「【推測】」で始める。事実と予測を混ぜない。確認できない事項は「確認できない」と書く。",
+].join("\n");
+
+export const QUIZ_SYSTEM = [
+  BASE_RULES,
+  '出力スキーマ: {"questions":[{"type":("choice"|"truefalse"|"short"),"question":string,"choices":string[],"answer":string,"explanation":string}]}',
+  "- questions: choice（選択式）・truefalse（○×）・short（短答）の各型を1問以上含める。",
+  "- choice型はchoicesを2件以上付け、answerはchoicesのいずれかと完全一致させる。",
+  "- truefalse型のanswerは「○」か「×」のいずれかにする。choicesは不要。",
+  "- short型のanswerは短い正答または「確認できない」にする。choicesは不要。",
+  "- explanation: 正誤の根拠を記事の範囲で説明する。記事にない事項を正答にしない。",
+].join("\n");
+
+/** 用語ステージ用のmessages配列を作る（当該用語のみ再生成）。 */
+export function buildTermsMessages(
+  chunk: string,
+  term: string,
+  level: string,
+): { role: string; content: string }[] {
+  return [
+    { role: "system", content: TERMS_SYSTEM },
+    {
+      role: "user",
+      content: `【記事抜粋】\n${chunk}\n\n【対象用語】\n${term}\n\n【レベル】\n${level}\n\n上記だけを根拠に、対象用語の解説をスキーマ通りのJSONで出力してください。`,
+    },
+  ];
+}
+
+/** 影響ステージ用のmessages配列を作る。 */
+export function buildImpactsMessages(chunk: string): { role: string; content: string }[] {
+  return [
+    { role: "system", content: IMPACTS_SYSTEM },
+    {
+      role: "user",
+      content: `【記事抜粋】\n${chunk}\n\n上記だけを根拠にスキーマ通りのJSONを出力してください。`,
+    },
+  ];
+}
+
+/** 展望ステージ用のmessages配列を作る。 */
+export function buildOutlookMessages(chunk: string): { role: string; content: string }[] {
+  return [
+    { role: "system", content: OUTLOOK_SYSTEM },
+    {
+      role: "user",
+      content: `【記事抜粋】\n${chunk}\n\n上記だけを根拠にスキーマ通りのJSONを出力してください。事実と予測を分離してください。`,
+    },
+  ];
+}
+
+/** 問題ステージ用のmessages配列を作る。 */
+export function buildQuizMessages(chunk: string): { role: string; content: string }[] {
+  return [
+    { role: "system", content: QUIZ_SYSTEM },
+    {
+      role: "user",
+      content: `【記事抜粋】\n${chunk}\n\n上記だけを根拠にスキーマ通りのJSONを出力してください。各型1問以上を含めてください。`,
+    },
+  ];
+}

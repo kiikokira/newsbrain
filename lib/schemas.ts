@@ -1,6 +1,6 @@
 /**
  * 分析スキーマ検証（クライアント安全: zodのみ、fetch/envなし）。
- * OllamaのJSON出力を検証する。Task 5で Term/Quiz 等を同ファイルに追加する。
+ * OllamaのJSON出力を検証する。
  */
 import { z } from "zod";
 
@@ -38,3 +38,70 @@ export const OverviewSchema = z
 
 export type Overview = z.infer<typeof OverviewSchema>;
 export type Provenance = Overview["provenance"][number];
+
+/** 用語レベル3段階。切替時は当該用語のみ再生成する。 */
+export const TERM_LEVELS = ["初級", "中級", "上級"] as const;
+export type TermLevel = (typeof TERM_LEVELS)[number];
+
+export const TermSchema = z.object({
+  term: nonEmpty,
+  level: z.enum(TERM_LEVELS),
+  explanation: nonEmpty,
+});
+export type Term = z.infer<typeof TermSchema>;
+
+/** 影響の5視点。記事と無関係の視点は省略する。 */
+export const IMPACT_VIEWPOINTS = ["社会", "経済", "技術", "国際", "日本"] as const;
+export type ImpactViewpoint = (typeof IMPACT_VIEWPOINTS)[number];
+
+export const ImpactsSchema = z
+  .object({
+    impacts: z
+      .array(
+        z.object({
+          viewpoint: z.enum(IMPACT_VIEWPOINTS),
+          content: nonEmpty,
+        }),
+      )
+      .min(1)
+      .max(IMPACT_VIEWPOINTS.length),
+  })
+  .refine((v) => new Set(v.impacts.map((i) => i.viewpoint)).size === v.impacts.length, {
+    message: "viewpointの重複は許可しません",
+  });
+export type Impacts = z.infer<typeof ImpactsSchema>;
+
+/** 展望は事実と予測を分離する。 */
+export const OutlookSchema = z.object({
+  facts: z.array(nonEmpty).min(1),
+  predictions: z.array(nonEmpty).min(1),
+});
+export type Outlook = z.infer<typeof OutlookSchema>;
+
+/** 問題形式。各型1問以上が必須。 */
+export const QUIZ_TYPES = ["choice", "truefalse", "short"] as const;
+export type QuizType = (typeof QUIZ_TYPES)[number];
+
+const QuizQuestionSchema = z
+  .object({
+    type: z.enum(QUIZ_TYPES),
+    question: nonEmpty,
+    choices: z.array(nonEmpty).optional(),
+    answer: nonEmpty,
+    explanation: nonEmpty,
+  })
+  .refine(
+    (v) =>
+      v.type !== "choice" || (v.choices !== undefined && v.choices.length >= 2),
+    { message: "choice型はchoicesを2件以上必要とします" },
+  );
+
+export const QuizSchema = z
+  .object({
+    questions: z.array(QuizQuestionSchema).min(QUIZ_TYPES.length),
+  })
+  .refine(
+    (v) => QUIZ_TYPES.every((t) => v.questions.some((q) => q.type === t)),
+    { message: "各型1問以上が必要です" },
+  );
+export type Quiz = z.infer<typeof QuizSchema>;
