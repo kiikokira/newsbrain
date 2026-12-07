@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import OllamaBadge from "../../components/OllamaBadge";
 import { useOllamaStatus } from "../../hooks/useOllamaStatus";
 import { getEnv } from "../../lib/env";
@@ -8,82 +8,11 @@ import {
   classifyStatus,
   type OllamaStatusState,
 } from "../../lib/ollama";
-
-interface SavedSettings {
-  baseUrl: string;
-  model: string;
-  contextLen: number;
-}
-
-const DB_NAME = "newsbrain";
-const STORE_NAME = "settings";
-const SETTINGS_KEY = "ollama";
-const LS_KEY = "newsbrain.settings";
-
-function openDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, 1);
-    req.onupgradeneeded = () => {
-      if (!req.result.objectStoreNames.contains(STORE_NAME)) {
-        req.result.createObjectStore(STORE_NAME);
-      }
-    };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error ?? new Error("確認できない"));
-  });
-}
-
-async function loadSettings(): Promise<SavedSettings | null> {
-  try {
-    const db = await openDb();
-    try {
-      const value = await new Promise<SavedSettings | null>(
-        (resolve, reject) => {
-          const tx = db.transaction(STORE_NAME, "readonly");
-          const req = tx.objectStore(STORE_NAME).get(SETTINGS_KEY);
-          req.onsuccess = () =>
-            resolve((req.result as SavedSettings | undefined) ?? null);
-          req.onerror = () => reject(req.error ?? new Error("確認できない"));
-        },
-      );
-      if (value) return value;
-    } finally {
-      db.close();
-    }
-  } catch {
-    // IndexedDB不可時は localStorage にフォールバック
-  }
-  try {
-    const raw = localStorage.getItem(LS_KEY);
-    if (raw) return JSON.parse(raw) as SavedSettings;
-  } catch {
-    // 読み出せなければ既定値を使う
-  }
-  return null;
-}
-
-async function storeSettings(value: SavedSettings): Promise<void> {
-  try {
-    const db = await openDb();
-    try {
-      await new Promise<void>((resolve, reject) => {
-        const tx = db.transaction(STORE_NAME, "readwrite");
-        tx.objectStore(STORE_NAME).put(value, SETTINGS_KEY);
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => reject(tx.error ?? new Error("確認できない"));
-      });
-    } finally {
-      db.close();
-    }
-  } catch {
-    // IndexedDB不可でも localStorage には残す
-  }
-  try {
-    localStorage.setItem(LS_KEY, JSON.stringify(value));
-  } catch {
-    // 保存できなくても画面には成功・失敗を表示側で扱う
-  }
-}
+import {
+  getOllamaSettings,
+  saveOllamaSettings,
+} from "../../lib/repo/settings";
+import { clearAllData, exportJSON, importJSON } from "../../lib/db";
 
 export default function SettingsPage() {
   const env = getEnv();
@@ -98,17 +27,22 @@ export default function SettingsPage() {
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [dataNotice, setDataNotice] = useState<string | null>(null);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const fileRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     let cancelled = false;
-    void loadSettings().then((saved) => {
-      if (cancelled || !saved) return;
-      if (saved.baseUrl) setBaseUrl(saved.baseUrl);
-      if (saved.model) setModel(saved.model);
-      if (typeof saved.contextLen === "number" && saved.contextLen > 0) {
-        setContextLen(saved.contextLen);
-      }
-    });
+    void getOllamaSettings()
+      .then((saved) => {
+        if (cancelled || !saved) return;
+        if (saved.baseUrl) setBaseUrl(saved.baseUrl);
+        if (saved.model) setModel(saved.model);
+        if (typeof saved.contextLen === "number" && saved.contextLen > 0) {
+          setContextLen(saved.contextLen);
+        }
+      })
+      .catch(() => undefined);
     return () => {
       cancelled = true;
     };
@@ -181,13 +115,58 @@ export default function SettingsPage() {
       setSaving(false);
       return;
     }
-    await storeSettings({
+    await saveOllamaSettings({
       baseUrl: baseUrl.trim() || env.ollamaBaseUrl,
       model: model.trim() || env.ollamaModel,
       contextLen: Math.floor(parsed),
     });
     setSaving(false);
     setNotice("設定を保存しました。");
+  }
+
+  async function handleExport() {
+    setDataNotice(null);
+    try {
+      const json = await exportJSON();
+      const blob = new Blob([json], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `newsbrain-${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setDataNotice("エクスポートしました。");
+    } catch {
+      setDataNotice("エクスポートできませんでした。");
+    }
+  }
+
+  async function handleImportFile(file: File) {
+    setDataNotice(null);
+    try {
+      const text = await file.text();
+      const result = await importJSON(text);
+      setDataNotice(
+        `取り込みました（記事${result.articles}件・カテゴリ${result.categories}件）。`,
+      );
+    } catch {
+      setDataNotice("取り込めませんでした。ファイル形式を確認してください。");
+    }
+  }
+
+  async function handleClearAll() {
+    if (!confirmClear) {
+      setConfirmClear(true);
+      return;
+    }
+    setDataNotice(null);
+    try {
+      await clearAllData();
+      setConfirmClear(false);
+      setDataNotice("すべてのデータを削除しました。");
+    } catch {
+      setDataNotice("削除できませんでした。");
+    }
   }
 
   return (
@@ -311,6 +290,61 @@ export default function SettingsPage() {
           現在の既定値: {env.ollamaBaseUrl} / {env.ollamaModel}
         </p>
       </form>
+
+      <div className="mt-2 flex flex-col gap-3 border-t border-slate-200 pt-4 dark:border-slate-800">
+        <h2 className="text-lg font-bold">データ管理</h2>
+        <p className="text-xs text-slate-500 dark:text-slate-400">
+          保存した記事とカテゴリをJSONで書き出し・取り込みできます。
+        </p>
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={() => void handleExport()}
+            className="rounded-lg border border-slate-300 px-4 py-2 text-sm dark:border-slate-700"
+          >
+            エクスポート
+          </button>
+          <button
+            type="button"
+            onClick={() => fileRef.current?.click()}
+            className="rounded-lg border border-slate-300 px-4 py-2 text-sm dark:border-slate-700"
+          >
+            インポート
+          </button>
+          <input
+            ref={fileRef}
+            type="file"
+            accept="application/json"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              e.target.value = "";
+              if (f) void handleImportFile(f);
+            }}
+          />
+          <button
+            type="button"
+            onClick={() => void handleClearAll()}
+            className="rounded-lg border border-red-300 px-4 py-2 text-sm text-red-600 dark:border-red-800 dark:text-red-400"
+          >
+            {confirmClear ? "本当に全削除する" : "全削除"}
+          </button>
+          {confirmClear && (
+            <button
+              type="button"
+              onClick={() => setConfirmClear(false)}
+              className="rounded-lg border border-slate-300 px-4 py-2 text-sm dark:border-slate-700"
+            >
+              やめる
+            </button>
+          )}
+        </div>
+        {dataNotice && (
+          <p role="status" className="text-sm">
+            {dataNotice}
+          </p>
+        )}
+      </div>
     </section>
   );
 }

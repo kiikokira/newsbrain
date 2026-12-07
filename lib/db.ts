@@ -1,0 +1,154 @@
+/**
+ * Dexie 永続化層。DB名 `newsbrain` はTask 2の設定画面と共有する。
+ * settingsストアは out-of-line キー（`''`）で Task 2 の生IndexedDB
+ * （createObjectStore("settings")＋put(value, "ollama")）と互換にし、
+ * ollama設定はキー "ollama"、他は分離キーで共存させる。
+ * 既存v1（settingsのみ）からの移行のためスキーマ版は2とする。
+ */
+import Dexie, { type Table } from "dexie";
+import { ExportSchema, type Article, type Category } from "./validate";
+
+export const DB_NAME = "newsbrain";
+export const DB_VERSION = 2;
+
+/** 既定カテゴリ8種（設計書§5準拠）。 */
+export const DEFAULT_CATEGORIES = [
+  "AI・テクノロジー",
+  "経済・金融",
+  "政治・国際",
+  "環境・エネルギー",
+  "科学・医学",
+  "社会問題",
+  "ビジネス",
+  "その他",
+] as const;
+
+export interface TermEntry {
+  id: string;
+  articleId: string;
+  term: string;
+  level: string;
+  explanation: string;
+}
+
+export interface NodeEntry {
+  id: string;
+  kind: "article" | "term";
+  label: string;
+  category?: string;
+}
+
+export interface EdgeEntry {
+  id: string;
+  fromId: string;
+  toId: string;
+  type: string;
+  reason: string;
+  score: number;
+}
+
+export interface QuizEntry {
+  id: string;
+  articleId: string;
+  type: string;
+  question: string;
+  answer: string;
+}
+
+export interface AttemptEntry {
+  id: string;
+  quizId: string;
+  articleId: string;
+  correct: boolean;
+  score?: number;
+  at: string;
+}
+
+export interface LearnEvent {
+  id: string;
+  articleId: string;
+  kind: string;
+  dueAt: string;
+  level: number;
+}
+
+export class NewsbrainDB extends Dexie {
+  articles!: Table<Article, string>;
+  terms!: Table<TermEntry, string>;
+  nodes!: Table<NodeEntry, string>;
+  edges!: Table<EdgeEntry, string>;
+  quizzes!: Table<QuizEntry, string>;
+  attempts!: Table<AttemptEntry, string>;
+  learnEvents!: Table<LearnEvent, string>;
+  /** out-of-lineキー。ollama設定("ollama")と他設定が共存する。 */
+  settings!: Table<unknown, string>;
+  categories!: Table<Category, string>;
+
+  constructor() {
+    super(DB_NAME);
+    this.version(DB_VERSION).stores({
+      articles: "id, savedAt, updatedAt, category, fav",
+      terms: "id, articleId",
+      nodes: "id, kind",
+      edges: "id, fromId, toId",
+      quizzes: "id, articleId",
+      attempts: "id, quizId, at",
+      learnEvents: "id, articleId, dueAt",
+      settings: "",
+      categories: "name",
+    });
+  }
+}
+
+export const db = new NewsbrainDB();
+
+/** 既定カテゴリ8種を空のときだけ投入する。 */
+export async function ensureSeeded(): Promise<void> {
+  const count = await db.categories.count();
+  if (count === 0) {
+    await db.categories.bulkPut(DEFAULT_CATEGORIES.map((name) => ({ name })));
+  }
+}
+
+/** 全データをJSON文字列で書き出す（記事＋カテゴリ、全文は持たない）。 */
+export async function exportJSON(): Promise<string> {
+  const [articles, categories] = await Promise.all([
+    db.articles.toArray(),
+    db.categories.toArray(),
+  ]);
+  return JSON.stringify({
+    version: 1 as const,
+    exportedAt: new Date().toISOString(),
+    articles,
+    categories,
+  });
+}
+
+/** Zod検証後に取り込む。不正なら投げる（部分書き込みしない）。 */
+export async function importJSON(json: unknown): Promise<{
+  articles: number;
+  categories: number;
+}> {
+  const raw = typeof json === "string" ? JSON.parse(json) : json;
+  const parsed = ExportSchema.parse(raw);
+  await db.transaction(
+    "rw",
+    [db.articles, db.categories],
+    async () => {
+      await db.articles.bulkPut(parsed.articles);
+      await db.categories.bulkPut(parsed.categories);
+    },
+  );
+  return { articles: parsed.articles.length, categories: parsed.categories.length };
+}
+
+/** 全ストアを空にする（設定画面の全削除用）。 */
+export async function clearAllData(): Promise<void> {
+  await db.transaction(
+    "rw",
+    [db.articles, db.terms, db.nodes, db.edges, db.quizzes, db.attempts, db.learnEvents, db.settings, db.categories],
+    async () => {
+      await Promise.all(db.tables.map((t) => t.clear()));
+    },
+  );
+}
