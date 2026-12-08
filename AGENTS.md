@@ -15,3 +15,10 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
 Upgrade reminders emitted by this project's installed Next.js CLI during `next dev` or `next build` are part of the `experimental.agentUpgrade` workflow. Follow these reminders' instructions while respecting user instructions declining upgrades.
 
 <!-- END:nextjs-agent-upgrade -->
+
+## NewsBrain運用ルール（恒久・ユーザー指示）
+
+- 機能の追加・変更をGitHub（`kiikokira/newsbrain` の `main`）に反映したら、必ずスマホ（公開サイト https://newsbrain.kiiko2641.workers.dev）にも反映する。
+- 手順：`npm test` → `npm run typecheck` → `npx opennextjs-cloudflare build` → `npx wrangler deploy`。成功したら公開URLで動作確認する。
+- 文書のみの変更（台帳・設計書など）でアプリ本体が変わらない場合はデプロイ不要。ただしGitHubへのpushは行う。
+- スマホ実機で確認できない項目は「未確認」と明記し、確認済みと偽らない。
