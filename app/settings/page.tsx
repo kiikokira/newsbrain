@@ -12,7 +12,20 @@ import {
   getOllamaSettings,
   saveOllamaSettings,
 } from "../../lib/repo/settings";
+import {
+  getAiSettings,
+  saveAiSettings,
+} from "../../lib/repo/aiSettings";
+import { DEFAULT_AI_MODEL } from "../../lib/ai/models";
 import { clearAllData, exportJSON, importJSON } from "../../lib/db";
+import {
+  fetchMe,
+  login as syncLogin,
+  logout as syncLogout,
+  pullAll,
+  pushAll,
+  setupPassword,
+} from "../../lib/sync/client";
 
 export default function SettingsPage() {
   const env = getEnv();
@@ -30,6 +43,176 @@ export default function SettingsPage() {
   const [dataNotice, setDataNotice] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
+
+  const [aiModel, setAiModel] = useState<string>(DEFAULT_AI_MODEL);
+  const [aiChoices, setAiChoices] = useState<{ id: string; label: string }[]>([]);
+  const [aiSaving, setAiSaving] = useState(false);
+  const [aiNotice, setAiNotice] = useState<string | null>(null);
+  const [aiUsage, setAiUsage] = useState<{
+    totalNeurons: number;
+    limit: number;
+    remaining: number;
+    level: string;
+  } | null>(null);
+  const [verifying, setVerifying] = useState(false);
+  const [verifyResults, setVerifyResults] = useState<
+    { model: string; ok: boolean; text?: string; error?: string }[]
+  >([]);
+
+  const [syncMode, setSyncMode] = useState<string>("local");
+  const [syncInit, setSyncInit] = useState(false);
+  const [syncUser, setSyncUser] = useState<string | null>(null);
+  const [syncPass, setSyncPass] = useState("");
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    void getAiSettings()
+      .then((s) => {
+        if (!cancelled) setAiModel(s.model);
+      })
+      .catch(() => undefined);
+    void fetch("/api/ai/models", { cache: "no-store" })
+      .then((r) => r.json())
+      .then((d: { models?: { id: string; label: string }[] }) => {
+        if (!cancelled && Array.isArray(d.models)) setAiChoices(d.models);
+      })
+      .catch(() => undefined);
+    void fetch("/api/ai/usage", { cache: "no-store" })
+      .then((r) => r.json())
+      .then((d) => {
+        if (!cancelled) setAiUsage(d);
+      })
+      .catch(() => undefined);
+    void fetchMe()
+      .then((m) => {
+        if (!cancelled) {
+          setSyncMode(m.mode);
+          setSyncInit(m.initialized);
+          setSyncUser(m.user);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  async function handleAiSave() {
+    setAiSaving(true);
+    setAiNotice(null);
+    try {
+      await saveAiSettings({ model: aiModel });
+      setAiNotice("AIモデルを保存しました。保存済み記事は消えません。");
+    } catch {
+      setAiNotice("AIモデルの保存に失敗しました。");
+    } finally {
+      setAiSaving(false);
+    }
+  }
+
+  async function handleVerify() {
+    setVerifying(true);
+    setVerifyResults([]);
+    try {
+      const res = await fetch("/api/ai/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        results?: { model: string; ok: boolean; text?: string; error?: string }[];
+      } | null;
+      if (data && Array.isArray(data.results)) setVerifyResults(data.results);
+      const u = await fetch("/api/ai/usage", { cache: "no-store" })
+        .then((r) => r.json())
+        .catch(() => null);
+      if (u) setAiUsage(u);
+    } catch {
+      setVerifyResults([]);
+    } finally {
+      setVerifying(false);
+    }
+  }
+
+  async function refreshSync() {
+    try {
+      const m = await fetchMe();
+      setSyncMode(m.mode);
+      setSyncInit(m.initialized);
+      setSyncUser(m.user);
+    } catch {
+      // 無視
+    }
+  }
+
+  async function handleSyncSetup() {
+    setSyncBusy(true);
+    setSyncNotice(null);
+    try {
+      await setupPassword(syncPass);
+      setSyncPass("");
+      await refreshSync();
+      setSyncNotice("パスワードを登録しました。");
+    } catch (e) {
+      setSyncNotice(e instanceof Error ? e.message : "登録できませんでした");
+    } finally {
+      setSyncBusy(false);
+    }
+  }
+
+  async function handleSyncLogin() {
+    setSyncBusy(true);
+    setSyncNotice(null);
+    try {
+      await syncLogin(syncPass);
+      setSyncPass("");
+      await refreshSync();
+      setSyncNotice("ログインしました。");
+    } catch (e) {
+      setSyncNotice(e instanceof Error ? e.message : "ログインできませんでした");
+    } finally {
+      setSyncBusy(false);
+    }
+  }
+
+  async function handleSyncLogout() {
+    setSyncBusy(true);
+    try {
+      await syncLogout();
+      await refreshSync();
+      setSyncNotice("ログアウトしました。");
+    } finally {
+      setSyncBusy(false);
+    }
+  }
+
+  async function handlePush() {
+    setSyncBusy(true);
+    setSyncNotice(null);
+    try {
+      const n = await pushAll();
+      setSyncNotice(`クラウドに保存しました（記事${n}件）。`);
+    } catch (e) {
+      setSyncNotice(e instanceof Error ? e.message : "同期できませんでした");
+    } finally {
+      setSyncBusy(false);
+    }
+  }
+
+  async function handlePull() {
+    setSyncBusy(true);
+    setSyncNotice(null);
+    try {
+      const n = await pullAll();
+      setSyncNotice(`クラウドから取得しました（記事${n}件）。`);
+    } catch (e) {
+      setSyncNotice(e instanceof Error ? e.message : "取得できませんでした");
+    } finally {
+      setSyncBusy(false);
+    }
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -172,7 +355,19 @@ export default function SettingsPage() {
   return (
     <section className="flex flex-col gap-4">
       <h1 className="text-2xl font-bold">設定</h1>
-      <OllamaBadge state={headerStatus.state} />
+      {syncMode === "d1" ? (
+        <p className="rounded-lg border border-sky-200 bg-sky-50 p-3 text-sm text-sky-900 dark:border-sky-800 dark:bg-sky-950 dark:text-sky-100">
+          公開版ではOllamaは使いません。下の「クラウドAI（Workers
+          AI）」が有効です。赤い「未接続」が出ても無視してOKです。
+        </p>
+      ) : (
+        <OllamaBadge state={headerStatus.state} />
+      )}
+
+      <h2 className="text-lg font-bold">ローカルAI（Ollama・自宅PC用）</h2>
+      <p className="-mt-2 text-xs text-slate-500 dark:text-slate-400">
+        自宅PCで `npm run dev` するときだけ使います。公開版では不要です。
+      </p>
 
       <form onSubmit={handleSave} className="flex flex-col gap-4">
         <label className="flex flex-col gap-1 text-sm">
@@ -290,6 +485,158 @@ export default function SettingsPage() {
           現在の既定値: {env.ollamaBaseUrl} / {env.ollamaModel}
         </p>
       </form>
+
+      <div className="mt-2 flex flex-col gap-3 border-t border-slate-200 pt-4 dark:border-slate-800">
+        <h2 className="text-lg font-bold">クラウドAI（Workers AI）</h2>
+        <p className="text-xs text-slate-500 dark:text-slate-400">
+          本番はここで選んだモデルを使います。APIキー不要。保存済み記事は消えません。有料モデルへの自動切替はしません。
+        </p>
+        <label className="flex flex-col gap-1 text-sm">
+          <span className="font-medium">モデル選択</span>
+          <select
+            value={aiModel}
+            onChange={(e) => setAiModel(e.target.value)}
+            className="rounded-lg border border-slate-300 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-900"
+          >
+            {(aiChoices.length > 0
+              ? aiChoices
+              : [{ id: DEFAULT_AI_MODEL, label: DEFAULT_AI_MODEL }]
+            ).map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={() => void handleAiSave()}
+            disabled={aiSaving}
+            className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900"
+          >
+            {aiSaving ? "保存中…" : "AIモデルを保存"}
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleVerify()}
+            disabled={verifying}
+            className="rounded-lg border border-slate-300 px-4 py-2 text-sm disabled:opacity-50 dark:border-slate-700"
+          >
+            {verifying ? "検証中…" : "疎通を検証（少量消費）"}
+          </button>
+        </div>
+        {aiNotice && (
+          <p role="status" className="text-sm">
+            {aiNotice}
+          </p>
+        )}
+        {aiUsage && (
+          <p className="text-sm text-slate-600 dark:text-slate-300">
+            本日の使用量: {aiUsage.totalNeurons} / {aiUsage.limit} Neurons（残
+            {aiUsage.remaining}・{aiUsage.level}）。09:00(JST)に回復。
+          </p>
+        )}
+        {verifyResults.length > 0 && (
+          <ul className="flex flex-col gap-1 text-sm">
+            {verifyResults.map((r) => (
+              <li key={r.model}>
+                {r.model}: {r.ok ? `OK（${r.text ?? ""}）` : `NG（${r.error ?? ""}）`}
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+
+      <div className="mt-2 flex flex-col gap-3 border-t border-slate-200 pt-4 dark:border-slate-800">
+        <h2 className="text-lg font-bold">同期（PC・スマホ共有）</h2>
+        <p className="text-xs text-slate-500 dark:text-slate-400">
+          {syncMode === "local"
+            ? "ローカル動作中です（この端末のみ）。デプロイ後にクラウド同期が有効になります。"
+            : syncInit
+              ? `クラウド同期：${syncUser ? "ログイン中" : "未ログイン"}`
+              : "初回はパスワード（8文字以上）を登録してください。"}
+        </p>
+        {syncMode !== "local" && (
+          <>
+            {!syncInit ? (
+              <label className="flex flex-col gap-1 text-sm">
+                <span className="font-medium">初回パスワード登録</span>
+                <span className="flex gap-2">
+                  <input
+                    type="password"
+                    value={syncPass}
+                    onChange={(e) => setSyncPass(e.target.value)}
+                    autoComplete="new-password"
+                    className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-900"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleSyncSetup()}
+                    disabled={syncBusy || syncPass.length < 8}
+                    className="shrink-0 rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900"
+                  >
+                    登録
+                  </button>
+                </span>
+              </label>
+            ) : syncUser ? (
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handlePush()}
+                  disabled={syncBusy}
+                  className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900"
+                >
+                  クラウドに保存
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handlePull()}
+                  disabled={syncBusy}
+                  className="rounded-lg border border-slate-300 px-4 py-2 text-sm disabled:opacity-50 dark:border-slate-700"
+                >
+                  クラウドから取得
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSyncLogout()}
+                  disabled={syncBusy}
+                  className="rounded-lg border border-slate-300 px-4 py-2 text-sm disabled:opacity-50 dark:border-slate-700"
+                >
+                  ログアウト
+                </button>
+              </div>
+            ) : (
+              <label className="flex flex-col gap-1 text-sm">
+                <span className="font-medium">パスワード</span>
+                <span className="flex gap-2">
+                  <input
+                    type="password"
+                    value={syncPass}
+                    onChange={(e) => setSyncPass(e.target.value)}
+                    autoComplete="current-password"
+                    className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-900"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleSyncLogin()}
+                    disabled={syncBusy || syncPass === ""}
+                    className="shrink-0 rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900"
+                  >
+                    ログイン
+                  </button>
+                </span>
+              </label>
+            )}
+            {syncNotice && (
+              <p role="status" className="text-sm">
+                {syncNotice}
+              </p>
+            )}
+          </>
+        )}
+      </div>
 
       <div className="mt-2 flex flex-col gap-3 border-t border-slate-200 pt-4 dark:border-slate-800">
         <h2 className="text-lg font-bold">データ管理</h2>

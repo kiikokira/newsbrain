@@ -69,6 +69,15 @@ function NavLinks({ onNavigate }: { onNavigate?: () => void }) {
 
 export default function Sidebar() {
   const [open, setOpen] = useState(false);
+  const pathname = usePathname();
+  const bottomNav = [
+    { href: "/", label: "ホーム", icon: Home },
+    { href: "/analyze", label: "ニュース", icon: FileSearch },
+    { href: "/review", label: "復習", icon: History },
+    { href: "/analyze", label: "分析", icon: FileSearch },
+  ];
+  const isBottomActive = (href: string) =>
+    href === "/" ? pathname === "/" : pathname.startsWith(href);
 
   return (
     <>
@@ -81,12 +90,54 @@ export default function Sidebar() {
             onClick={() => setOpen((v) => !v)}
             aria-label={open ? "メニューを閉じる" : "メニューを開く"}
             aria-expanded={open}
-            className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 text-slate-700 dark:border-slate-700 dark:text-slate-200"
+            className="inline-flex h-11 w-11 items-center justify-center rounded-lg border border-slate-200 text-slate-700 dark:border-slate-700 dark:text-slate-200"
           >
             {open ? <X size={20} /> : <Menu size={20} />}
           </button>
         </div>
       </div>
+
+      {/* スマホ用：画面下部固定ナビ（セーフエリア対応）。サイドバーは常時表示しない。 */}
+      <nav
+        aria-label="主要メニュー"
+        className="fixed inset-x-0 bottom-0 z-30 border-t border-slate-200 bg-white/95 backdrop-blur md:hidden dark:border-slate-800 dark:bg-slate-950/95"
+        style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
+      >
+        <ul className="grid grid-cols-5">
+          {bottomNav.map((item) => {
+            const Icon = item.icon;
+            const active = isBottomActive(item.href);
+            return (
+              <li key={item.href}>
+                <Link
+                  href={item.href}
+                  aria-current={active ? "page" : undefined}
+                  className={`flex min-h-16 flex-col items-center justify-center gap-1 py-2 text-xs font-medium ${
+                    active
+                      ? "text-slate-900 dark:text-slate-100"
+                      : "text-slate-500 dark:text-slate-400"
+                  }`}
+                >
+                  <Icon size={22} aria-hidden />
+                  <span>{item.label}</span>
+                </Link>
+              </li>
+            );
+          })}
+          <li>
+            <button
+              type="button"
+              onClick={() => setOpen((v) => !v)}
+              aria-expanded={open}
+              aria-label="その他のメニュー"
+              className="flex min-h-16 w-full flex-col items-center justify-center gap-1 py-2 text-xs font-medium text-slate-500 dark:text-slate-400"
+            >
+              <Menu size={22} aria-hidden />
+              <span>その他</span>
+            </button>
+          </li>
+        </ul>
+      </nav>
 
       {open && (
         <div className="fixed inset-0 z-40 md:hidden">

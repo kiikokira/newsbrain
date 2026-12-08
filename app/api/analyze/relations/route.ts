@@ -10,11 +10,18 @@ import { NextResponse } from "next/server";
 import { getEnv } from "../../../../lib/env";
 import {
   assertLocalOllamaUrl,
-  chatOllama,
   OllamaChatError,
   resolveBaseUrl,
   type ChatOllamaMessage,
 } from "../../../../lib/ollama-server";
+import {
+  CLOUD_DOWN_MESSAGE,
+  FREE_EXHAUSTED_MESSAGE,
+  chatAndRecord,
+  isBindingMissingMessage,
+  isFreeExhaustedMessage,
+  resolveRequestModel,
+} from "../../../../lib/ai/routeChat";
 import { withSlot } from "../../../../lib/mutex";
 import { chunkText, pickPrimaryChunks } from "../../../../lib/chunk";
 import { cacheGet, cacheKey, cacheSet, hashArticle } from "../../../../lib/cache";
@@ -37,11 +44,10 @@ export const NO_MODEL_MESSAGE =
 export const UNKNOWN_MESSAGE = "確認できない";
 
 const OLLAMA_TIMEOUT_MS = 120_000;
-const NUM_PREDICT = 1024;
+const NUM_PREDICT = 1536;
 const MAX_CANDIDATES = 20;
 
 interface StageCall {
-  base: string;
   model: string;
   contextLen: number;
   signal: AbortSignal;
@@ -80,16 +86,13 @@ async function chatContent(
   messages: ChatOllamaMessage[],
   opts: StageCall,
 ): Promise<string> {
-  const data = await chatOllama({
-    baseUrl: opts.base,
+  return chatAndRecord(messages, {
     model: opts.model,
-    messages,
-    format: "json",
-    options: { num_ctx: opts.contextLen, num_predict: NUM_PREDICT },
-    timeoutMs: OLLAMA_TIMEOUT_MS,
+    contextLen: opts.contextLen,
+    maxTokens: NUM_PREDICT,
     signal: opts.signal,
+    kind: "relations",
   });
-  return extractContent(data);
 }
 
 /** 関連提案を1段階で実行する。JSON崩れ時は修復再試行1回のみ。 */
@@ -166,12 +169,22 @@ export async function POST(request: Request) {
   }
 
   const env = getEnv();
-  const model = typeof body.model === "string" && body.model.trim() !== "" ? body.model.trim() : env.ollamaModel;
-  const base = resolveBaseUrl(typeof body.baseUrl === "string" ? body.baseUrl : undefined);
+  let model: string;
+  let isCloudModel = false;
   try {
-    assertLocalOllamaUrl(base);
+    const resolved = resolveRequestModel(body.model);
+    model = resolved.model;
+    isCloudModel = resolved.isCloudModel;
   } catch {
-    return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 400 });
+    return NextResponse.json({ message: "有料モデルはWorkers Freeでは利用できません" }, { status: 400 });
+  }
+  if (!isCloudModel) {
+    const base = resolveBaseUrl(typeof body.baseUrl === "string" ? body.baseUrl : undefined);
+    try {
+      assertLocalOllamaUrl(base);
+    } catch {
+      return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 400 });
+    }
   }
 
   const chunks = chunkText(text);
@@ -201,7 +214,6 @@ export async function POST(request: Request) {
   try {
     const result = await withSlot(async (): Promise<Relations> => {
       const opts: StageCall = {
-        base,
         model,
         contextLen: env.contextLen,
         signal: request.signal,
@@ -234,6 +246,12 @@ export async function POST(request: Request) {
     const message = e instanceof Error ? e.message : UNKNOWN_MESSAGE;
     if (message === NO_MODEL_MESSAGE || message === OLLAMA_DOWN_MESSAGE) {
       return NextResponse.json({ message }, { status: 502 });
+    }
+    if (isFreeExhaustedMessage(message)) {
+      return NextResponse.json({ message: FREE_EXHAUSTED_MESSAGE }, { status: 429 });
+    }
+    if (isBindingMissingMessage(message)) {
+      return NextResponse.json({ message: CLOUD_DOWN_MESSAGE }, { status: 502 });
     }
     return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 502 });
   }

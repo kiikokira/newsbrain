@@ -101,7 +101,7 @@ export const OVERVIEW_RETRY_SUFFIX = STAGE_RETRY_SUFFIX;
 export const TERMS_PROMPT_VERSION = "terms-v1";
 export const IMPACTS_PROMPT_VERSION = "impacts-v1";
 export const OUTLOOK_PROMPT_VERSION = "outlook-v1";
-export const QUIZ_PROMPT_VERSION = "quiz-v1";
+export const QUIZ_PROMPT_VERSION = "quiz-v2";
 
 export const TERMS_SYSTEM = [
   BASE_RULES,
@@ -127,7 +127,7 @@ export const OUTLOOK_SYSTEM = [
 export const QUIZ_SYSTEM = [
   BASE_RULES,
   '出力スキーマ: {"questions":[{"type":("choice"|"truefalse"|"short"),"question":string,"choices":string[],"answer":string,"explanation":string}]}',
-  "- questions: choice（選択式）・truefalse（○×）・short（短答）の各型を1問以上含める。",
+  "- questions: 合計5問。choice（選択式）・truefalse（○×）・short（短答）の各型を1問以上含める。",
   "- choice型はchoicesを2件以上付け、answerはchoicesのいずれかと完全一致させる。",
   "- truefalse型のanswerは「○」か「×」のいずれかにする。choicesは不要。",
   "- short型のanswerは短い正答または「確認できない」にする。choicesは不要。",

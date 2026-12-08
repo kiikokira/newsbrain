@@ -9,11 +9,18 @@ import { NextResponse } from "next/server";
 import { getEnv } from "../../../../lib/env";
 import {
   assertLocalOllamaUrl,
-  chatOllama,
   OllamaChatError,
   resolveBaseUrl,
   type ChatOllamaMessage,
 } from "../../../../lib/ollama-server";
+import {
+  CLOUD_DOWN_MESSAGE,
+  FREE_EXHAUSTED_MESSAGE,
+  chatAndRecord,
+  isBindingMissingMessage,
+  isFreeExhaustedMessage,
+  resolveRequestModel,
+} from "../../../../lib/ai/routeChat";
 import { withSlot } from "../../../../lib/mutex";
 import { chunkText, pickPrimaryChunks } from "../../../../lib/chunk";
 import { cacheGet, cacheKey, cacheSet, hashArticle } from "../../../../lib/cache";
@@ -34,7 +41,6 @@ const OLLAMA_TIMEOUT_MS = 120_000;
 const NUM_PREDICT = 2048;
 
 interface StageCall {
-  base: string;
   model: string;
   contextLen: number;
   signal: AbortSignal;
@@ -66,16 +72,13 @@ async function chatContent(
   messages: ChatOllamaMessage[],
   opts: StageCall,
 ): Promise<string> {
-  const data = await chatOllama({
-    baseUrl: opts.base,
+  return chatAndRecord(messages, {
     model: opts.model,
-    messages,
-    format: "json",
-    options: { num_ctx: opts.contextLen, num_predict: NUM_PREDICT },
-    timeoutMs: OLLAMA_TIMEOUT_MS,
+    contextLen: opts.contextLen,
+    maxTokens: NUM_PREDICT,
     signal: opts.signal,
+    kind: "quiz",
   });
-  return extractContent(data);
 }
 
 /** 理解度問題を1段階で実行する。JSON崩れ時は修復再試行1回のみ。 */
@@ -88,8 +91,10 @@ async function runQuiz(
     const parsed = QuizSchema.safeParse(extractJson(first));
     if (parsed.success) return parsed.data;
   } catch {
-    // 修復再試行へ
+    // 正規化パースへ
   }
+  const norm1 = normalizeQuizText(first);
+  if (norm1) return norm1;
   const second = await chatContent(
     [
       ...messages,
@@ -102,9 +107,56 @@ async function runQuiz(
     const parsed = QuizSchema.safeParse(extractJson(second));
     if (parsed.success) return parsed.data;
   } catch {
-    // 下の共通失敗へ
+    // 正規化パースへ
   }
+  const norm2 = normalizeQuizText(second);
+  if (norm2) return norm2;
   throw new Error(UNKNOWN_MESSAGE);
+}
+
+/**
+ * AIの表記ゆれを吸収してQuizへ正規化する。
+ * 〇/◯→○、✕/✖→×の丸め、choice回答の前後空白の丸めを行い、
+ * 仕様（各型1問以上・choice回答は選択肢と一致）を満たすものだけ残す。
+ * 満たせないものは捨てる（偽の問題は作らない）。
+ */
+function normalizeQuizText(text: string): Quiz | null {
+  let raw: unknown;
+  try {
+    raw = extractJson(text);
+  } catch {
+    return null;
+  }
+  if (typeof raw !== "object" || raw === null) return null;
+  const list = (raw as { questions?: unknown }).questions;
+  if (!Array.isArray(list)) return null;
+  const out: Quiz["questions"] = [];
+  for (const q of list.slice(0, 10)) {
+    if (typeof q !== "object" || q === null) continue;
+    const o = q as Record<string, unknown>;
+    const type = typeof o.type === "string" ? o.type.trim() : "";
+    if (type !== "choice" && type !== "truefalse" && type !== "short") continue;
+    const question = typeof o.question === "string" ? o.question.trim().slice(0, 300) : "";
+    let answer = typeof o.answer === "string" ? o.answer.trim().slice(0, 300) : "";
+    const explanation = typeof o.explanation === "string" ? o.explanation.trim().slice(0, 600) : "";
+    if (question === "" || answer === "" || explanation === "") continue;
+    if (type === "choice") {
+      if (!Array.isArray(o.choices)) continue;
+      const choices = (o.choices as unknown[])
+        .filter((c): c is string => typeof c === "string" && c.trim() !== "")
+        .map((c) => c.trim().slice(0, 200));
+      if (choices.length < 2 || !choices.includes(answer)) continue;
+      out.push({ type, question, choices, answer, explanation });
+    } else if (type === "truefalse") {
+      const norm = answer.replace(/[〇◯]/g, "○").replace(/[✕✖✗xX]/g, "×");
+      if (norm !== "○" && norm !== "×") continue;
+      out.push({ type, question, answer: norm, explanation });
+    } else {
+      out.push({ type, question, answer, explanation });
+    }
+  }
+  const parsed = QuizSchema.safeParse({ questions: out });
+  return parsed.success ? parsed.data : null;
 }
 
 export async function POST(request: Request) {
@@ -119,12 +171,22 @@ export async function POST(request: Request) {
   }
   const text = body.text;
   const env = getEnv();
-  const model = typeof body.model === "string" && body.model.trim() !== "" ? body.model.trim() : env.ollamaModel;
-  const base = resolveBaseUrl(typeof body.baseUrl === "string" ? body.baseUrl : undefined);
+  let model: string;
+  let isCloudModel = false;
   try {
-    assertLocalOllamaUrl(base);
+    const resolved = resolveRequestModel(body.model);
+    model = resolved.model;
+    isCloudModel = resolved.isCloudModel;
   } catch {
-    return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 400 });
+    return NextResponse.json({ message: "有料モデルはWorkers Freeでは利用できません" }, { status: 400 });
+  }
+  if (!isCloudModel) {
+    const base = resolveBaseUrl(typeof body.baseUrl === "string" ? body.baseUrl : undefined);
+    try {
+      assertLocalOllamaUrl(base);
+    } catch {
+      return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 400 });
+    }
   }
 
   const chunks = chunkText(text);
@@ -141,7 +203,6 @@ export async function POST(request: Request) {
   try {
     const result = await withSlot(async (): Promise<Quiz> => {
       const opts: StageCall = {
-        base,
         model,
         contextLen: env.contextLen,
         signal: request.signal,
@@ -168,6 +229,12 @@ export async function POST(request: Request) {
     const message = e instanceof Error ? e.message : UNKNOWN_MESSAGE;
     if (message === NO_MODEL_MESSAGE || message === OLLAMA_DOWN_MESSAGE) {
       return NextResponse.json({ message }, { status: 502 });
+    }
+    if (isFreeExhaustedMessage(message)) {
+      return NextResponse.json({ message: FREE_EXHAUSTED_MESSAGE }, { status: 429 });
+    }
+    if (isBindingMissingMessage(message)) {
+      return NextResponse.json({ message: CLOUD_DOWN_MESSAGE }, { status: 502 });
     }
     return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 502 });
   }

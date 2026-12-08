@@ -9,10 +9,17 @@ import { z } from "zod";
 import { getEnv } from "../../../../lib/env";
 import {
   assertLocalOllamaUrl,
-  chatOllama,
   OllamaChatError,
   resolveBaseUrl,
 } from "../../../../lib/ollama-server";
+import {
+  CLOUD_DOWN_MESSAGE,
+  FREE_EXHAUSTED_MESSAGE,
+  chatAndRecord,
+  isBindingMissingMessage,
+  isFreeExhaustedMessage,
+  resolveRequestModel,
+} from "../../../../lib/ai/routeChat";
 import { withSlot } from "../../../../lib/mutex";
 import {
   COACH_PROMPT_VERSION,
@@ -27,7 +34,7 @@ export const NO_MODEL_MESSAGE =
 export const UNKNOWN_MESSAGE = "確認できない";
 
 const OLLAMA_TIMEOUT_MS = 120_000;
-const NUM_PREDICT = 512;
+const NUM_PREDICT = 1024;
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 
 const CoachDocSchema = z.object({
@@ -212,17 +219,22 @@ export async function POST(request: Request) {
     : docs.map((d) => d.title);
 
   const env = getEnv();
-  const model =
-    typeof body.model === "string" && body.model.trim() !== ""
-      ? body.model.trim()
-      : env.ollamaModel;
-  const base = resolveBaseUrl(
-    typeof body.baseUrl === "string" ? body.baseUrl : undefined,
-  );
+  let model: string;
+  let isCloudModel = false;
   try {
-    assertLocalOllamaUrl(base);
+    const resolved = resolveRequestModel(body.model);
+    model = resolved.model;
+    isCloudModel = resolved.isCloudModel;
   } catch {
-    return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 400 });
+    return NextResponse.json({ message: "有料モデルはWorkers Freeでは利用できません" }, { status: 400 });
+  }
+  if (!isCloudModel) {
+    const base = resolveBaseUrl(typeof body.baseUrl === "string" ? body.baseUrl : undefined);
+    try {
+      assertLocalOllamaUrl(base);
+    } catch {
+      return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 400 });
+    }
   }
 
   const key = cacheKeyFor(stats, docs, model);
@@ -238,16 +250,14 @@ export async function POST(request: Request) {
   async function chatOnce(
     extra: { role: string; content: string }[],
   ): Promise<string[]> {
-    const data = await chatOllama({
-      baseUrl: base,
+    const text = await chatAndRecord([...messages, ...extra], {
       model,
-      messages: [...messages, ...extra],
-      format: "json",
-      options: { num_ctx: env.contextLen, num_predict: NUM_PREDICT },
-      timeoutMs: OLLAMA_TIMEOUT_MS,
+      contextLen: env.contextLen,
+      maxTokens: NUM_PREDICT,
       signal: request.signal,
+      kind: "coach",
     });
-    const parsed = CoachSchema.parse(extractJson(extractContent(data)));
+    const parsed = CoachSchema.parse(extractJson(text));
     return parsed.suggestions.map((s) => s.slice(0, 300));
   }
 

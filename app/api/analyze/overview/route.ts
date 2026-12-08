@@ -12,11 +12,14 @@ import { NextResponse } from "next/server";
 import { getEnv } from "../../../../lib/env";
 import {
   assertLocalOllamaUrl,
-  chatOllama,
   OllamaChatError,
   resolveBaseUrl,
   type ChatOllamaMessage,
 } from "../../../../lib/ollama-server";
+import { chatAI } from "../../../../lib/ai/provider";
+import { isAllowedModel, isBlockedPaidModel } from "../../../../lib/ai/models";
+import { getDailyUsage, recordUsage } from "../../../../lib/ai/store";
+import { DAILY_FREE_NEURONS, canRunAI } from "../../../../lib/ai/usage";
 import { withSlot } from "../../../../lib/mutex";
 import {
   chunkText,
@@ -46,9 +49,13 @@ export const OLLAMA_DOWN_MESSAGE =
 export const NO_MODEL_MESSAGE =
   "AIモデルが見つかりません。Ollamaにモデルをインストールしてください。";
 export const UNKNOWN_MESSAGE = "確認できない";
+export const FREE_EXHAUSTED_MESSAGE =
+  "本日の無料枠を使い切りました。翌09:00(JST)以降に再試行してください。";
+export const CLOUD_DOWN_MESSAGE =
+  "クラウドAIに接続できません。デプロイ環境で実行するか、設定でモデルを見直してください。";
 
 const OLLAMA_TIMEOUT_MS = 120_000;
-const NUM_PREDICT = 1024;
+const NUM_PREDICT = 2048;
 
 /** 束ね中間文の上限（200字前後のチャンク要約を束ねる。設計書の微調整枠）。 */
 export const INTERMEDIATE_BUNDLE_LIMIT = 3000;
@@ -105,10 +112,11 @@ interface StageSchema<T> {
 }
 
 interface StageCall {
-  base: string;
   model: string;
   contextLen: number;
   signal: AbortSignal;
+  /** Workers AIのallowlist IDならtrue（baseUrl検証をスキップ）。 */
+  isCloudModel: boolean;
 }
 
 /** 入力文字数の上限: contextから出力分を差し引いた概算（日本語2字≒1token）。 */
@@ -137,16 +145,41 @@ async function chatContent(
   messages: ChatOllamaMessage[],
   opts: StageCall,
 ): Promise<string> {
-  const data = await chatOllama({
-    baseUrl: opts.base,
+  const daily = await getDailyUsage();
+  if (!canRunAI(daily.totalNeurons, DAILY_FREE_NEURONS)) {
+    throw new Error(FREE_EXHAUSTED_MESSAGE);
+  }
+  const r = await chatAI({
     model: opts.model,
     messages,
-    format: "json",
-    options: { num_ctx: opts.contextLen, num_predict: NUM_PREDICT },
+    json: true,
+    maxTokens: NUM_PREDICT,
+    contextLen: opts.contextLen,
     timeoutMs: OLLAMA_TIMEOUT_MS,
     signal: opts.signal,
   });
-  return extractContent(data);
+  const text = r.text;
+  if (typeof text !== "string" || text.trim() === "") {
+    throw new Error("JSONとして読めませんでした");
+  }
+  // 使用量を記録（Workers AIのみ。OllamaはローカルでNeuronsを消費しない）。
+  // 実測が取れれば実測、なければ推定。失敗しても分析は続ける。
+  if (r.provider === "workers-ai" && typeof r.model === "string" && isAllowedModel(r.model)) {
+    const inputChars = messages.map((m) => m.content.length).reduce((a, b) => a + b, 0);
+    try {
+      await recordUsage({
+        model: r.model,
+        inputTokens: Math.ceil(inputChars / 2),
+        outputTokens: Math.ceil(text.length / 2),
+        neurons: r.usage?.neurons,
+        measured: !!r.usage?.measured,
+        kind: "analyze",
+      });
+    } catch {
+      // 記録失敗は無視（本体の分析を壊さない）
+    }
+  }
+  return text;
 }
 
 function tryParse<T>(schema: StageSchema<T>, content: string): T | null {
@@ -192,12 +225,30 @@ export async function POST(request: Request) {
   }
   const text = body.text;
   const env = getEnv();
-  const model = typeof body.model === "string" && body.model.trim() !== "" ? body.model.trim() : env.ollamaModel;
-  const base = resolveBaseUrl(typeof body.baseUrl === "string" ? body.baseUrl : undefined);
-  try {
-    assertLocalOllamaUrl(base);
-  } catch {
-    return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 400 });
+  const requested = typeof body.model === "string" ? body.model.trim() : "";
+  if (isBlockedPaidModel(requested)) {
+    return NextResponse.json({ message: "有料モデルはWorkers Freeでは利用できません" }, { status: 400 });
+  }
+  // 未指定時：本番(bindingあり)はWorkers既定、ローカルはOllama既定（既存互換）。
+  const { hasAiBinding } = await import("../../../../lib/ai/routeChat");
+  const hasBinding = hasAiBinding();
+  const { DEFAULT_AI_MODEL } = await import("../../../../lib/ai/models");
+  const rawModel = requested !== "" ? requested : hasBinding ? DEFAULT_AI_MODEL : env.ollamaModel;
+  const isCloudModel = isAllowedModel(rawModel);
+  const model = rawModel;
+  // Ollama経路のみlocalhost検証（クラウドモデルはスキップして既存を壊さない）。
+  if (!isCloudModel) {
+    const base = resolveBaseUrl(typeof body.baseUrl === "string" ? body.baseUrl : undefined);
+    try {
+      assertLocalOllamaUrl(base);
+    } catch {
+      return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 400 });
+    }
+  }
+
+  const daily = await getDailyUsage();
+  if (!canRunAI(daily.totalNeurons, DAILY_FREE_NEURONS)) {
+    return NextResponse.json({ message: FREE_EXHAUSTED_MESSAGE }, { status: 429 });
   }
 
   const chunks = chunkText(text);
@@ -216,10 +267,10 @@ export async function POST(request: Request) {
   try {
     const result = await withSlot(async (): Promise<Overview> => {
       const opts: StageCall = {
-        base,
         model,
         contextLen: env.contextLen,
         signal: request.signal,
+        isCloudModel,
       };
       // 単一チャンク相当（短文・tiny-tail）は従来通り3段階。階層経路は
       // 有効入力で判定し、要約対象は先頭MAX_HIERARCHICAL_CHUNKS件に cap する。
@@ -275,6 +326,12 @@ export async function POST(request: Request) {
     const message = e instanceof Error ? e.message : UNKNOWN_MESSAGE;
     if (message === NO_MODEL_MESSAGE || message === OLLAMA_DOWN_MESSAGE) {
       return NextResponse.json({ message }, { status: 502 });
+    }
+    if (message === FREE_EXHAUSTED_MESSAGE) {
+      return NextResponse.json({ message }, { status: 429 });
+    }
+    if (typeof message === "string" && message.includes("Workers AI binding")) {
+      return NextResponse.json({ message: CLOUD_DOWN_MESSAGE }, { status: 502 });
     }
     return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 502 });
   }

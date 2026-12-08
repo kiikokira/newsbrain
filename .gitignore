@@ -3,12 +3,18 @@ node_modules/
 .next/
 out/
 
+# cloudflare build outputs (regenerable)
+.open-next/
+.wrangler/
+
 # superpowers scratch (ledger, briefs, review packages)
 .superpowers/
 
 # build / debug
 *.tsbuildinfo
 next-env.d.ts
+cloudflare-env.d.ts
 
-# env
+# env / secrets (never commit)
 .env*.local
+.dev.vars
