@@ -74,7 +74,7 @@ export default function Sidebar() {
     { href: "/", label: "ホーム", icon: Home },
     { href: "/analyze", label: "ニュース", icon: FileSearch },
     { href: "/review", label: "復習", icon: History },
-    { href: "/analyze", label: "分析", icon: FileSearch },
+    { href: "/library", label: "ライブラリ", icon: Library },
   ];
   const isBottomActive = (href: string) =>
     href === "/" ? pathname === "/" : pathname.startsWith(href);
