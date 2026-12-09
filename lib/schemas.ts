@@ -197,6 +197,38 @@ export const QuizEssaySchema = z
   );
 export type QuizEssay = z.infer<typeof QuizEssaySchema>;
 
+/** 小論文採点ドラフト（Call1）の観点別素点。scoreは0〜4の整数。 */
+const GradeEssayAxisScoreSchema = z.object({
+  axis: z.enum(ESSAY_AXES),
+  score: z.number().int().min(0).max(4),
+  reason: z.string().trim().min(1).max(120),
+  quote: z.string().trim().max(120).optional(),
+});
+
+/** 小論文採点ドラフト（Call1: 観点別0〜4＋捏造検査）。 */
+export const GradeEssayDraftSchema = z.object({
+  axisScores: z.array(GradeEssayAxisScoreSchema).min(1).max(ESSAY_AXES.length),
+  hallucinationFlags: z.array(z.string().trim().min(1).max(200)).max(5),
+  articleUse: z.enum(["あり", "なし"]),
+});
+export type GradeEssayDraft = z.infer<typeof GradeEssayDraftSchema>;
+
+/** 小論文採点統合（Call2: 総合＋内訳＋6フィード＋信頼度／保留）。 */
+export const GradeEssaySchema = z.object({
+  axisScores: z.array(GradeEssayAxisScoreSchema).min(1).max(ESSAY_AXES.length),
+  total: z.number().int().min(0),
+  max: z.number().int().min(0),
+  strengths: z.string().trim().min(1),
+  improvements: z.string().trim().min(1),
+  howToImprove: z.string().trim().min(1),
+  deeper: z.string().trim().min(1),
+  improvedExample: z.string().trim().min(1).max(600),
+  confidence: z.enum(["high", "medium", "low"]),
+  hold: z.boolean(),
+  holdReason: z.string().trim().min(1).max(300).optional(),
+});
+export type GradeEssay = z.infer<typeof GradeEssaySchema>;
+
 /** 関連の型6種（同一テーマ/因果/共通技術/社会影響/対立/歴史）。根拠文必須。 */
 export const RELATION_TYPES = [
   "同一テーマ",

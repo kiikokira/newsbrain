@@ -276,6 +276,118 @@ export function buildGradeMessages(
   ];
 }
 
+/**
+ * 小論文採点の版。旧 `GRADE_PROMPT_VERSION="grade-v1"`（旧0-100カード用）は
+ * 旧routeのキャッシュキー互換のため残し、新essay採点はこの版を使う。
+ */
+export const GRADE_ESSAY_PROMPT_VERSION = "grade-v2-essay";
+
+/** 0〜4点の定義（draft/synth共通）。 */
+const GRADE_ESSAY_SCALE = [
+  "- 0点: 該当なし／大誤解（観点に触れていない、記事と正反対の理解）。",
+  "- 1点: 言及はあるが表層的（一般論・具体性なし）。",
+  "- 2点: 筋が通っている（主張と理由の対応あり）。合格ラインの目安。",
+  "- 3点: 鋭い（本質把握＋具体的な根拠・多角的な検討）。",
+  "- 4点: 本質＋独創＋多角（独自の視点・具体策が記事根拠と結びつく）。",
+].join("\n");
+
+/** 公平採点の7禁止（draft/synth共通）。 */
+const GRADE_ESSAY_FAIRNESS = [
+  "- 長さ加点の禁止: 回答の長さだけで高得点にしない。",
+  "- 短文減点の禁止: 短くても本質を突く回答を減点しない。",
+  "- 異視点減点の禁止: 想定と異なる視点でも、筋が通れば減点しない。",
+  "- 奇抜混同の禁止: 奇抜さだけを独創と混同して加点しない。",
+  "- 記事外補完の禁止: 記事にない事実をAIが補って根拠化しない。",
+  "- 良い解釈の禁止: 曖昧な部分を利用者に有利・不利へ都合よく解釈しない。",
+  "- 自信過剰の禁止: 根拠が薄いのに断定しない。迷う場合はconfidenceを下げholdを検討する。",
+].join("\n");
+
+export const GRADE_ESSAY_DRAFT_SYSTEM = [
+  BASE_RULES,
+  '出力スキーマ: {"axisScores":[{"axis":string,"score":0-4の整数,"reason":string,"quote"?:string}],"hallucinationFlags":string[],"articleUse":("あり"|"なし")}',
+  GRADE_ESSAY_SCALE,
+  "- axisScores: 指定axesの各観点を0〜4で素点付けする。reasonは120字以内で根拠と結び付けて書く。quoteは回答または記事からの120字以内の引用（任意）。",
+  '- hallucinationFlags: 記事にない事実を回答が事実扱いしている箇所を5件まで挙げる。なければ空配列。',
+  "- articleUse: 回答が記事内容を使っていれば「あり」、一般論だけで記事に触れていなければ「なし」。",
+  GRADE_ESSAY_FAIRNESS,
+].join("\n");
+
+export const GRADE_ESSAY_SYNTH_SYSTEM = [
+  BASE_RULES,
+  '出力スキーマ: {"axisScores":[...],"total":整数,"max":整数,"strengths":string,"improvements":string,"howToImprove":string,"deeper":string,"improvedExample":string,"confidence":("high"|"medium"|"low"),"hold":boolean,"holdReason"?:string}',
+  GRADE_ESSAY_SCALE,
+  "- 入力のドラフト素点を検証する。軸間矛盾・長さバイアス・異視点減点がないか自己点検し、必要なら素点を修正する。",
+  "- totalはaxisScoresの合計、maxは観点数×4にする。",
+  "- strengths/improvements/howToImprove/deeper: 良かった点・改善点・改善方法・深掘り視点を日本語で書く。「AIによる練習用評価」でありSFC公式基準・合否予測ではない。",
+  "- improvedExample: 利用者の考えを活かした改善参考例を600字以内で書く。",
+  "- confidence: ドラフトとの軸差≧2・根拠不足・捏造疑いがあればlowにする。判定に迷う場合は高く見積もらない。",
+  "- hold: ドラフトとの軸差≧2またはconfidence=lowならtrueにし、holdReasonに理由を書く（点数確定しない）。それ以外はfalseにする。",
+  GRADE_ESSAY_FAIRNESS,
+].join("\n");
+
+export interface GradeEssayDraftInput {
+  question: string;
+  axes: string[];
+  rubricHints: Record<string, string>;
+  excerpt: string;
+  answer: string;
+}
+
+export interface GradeEssaySynthInput {
+  question: string;
+  axes: string[];
+  excerpt: string;
+  answer: string;
+  draftJson: string;
+}
+
+function formatRubricHints(
+  axes: string[],
+  rubricHints: Record<string, string>,
+): string {
+  return axes.map((axis) => `- ${axis}: ${rubricHints[axis] ?? ""}`).join("\n");
+}
+
+/** 小論文採点ドラフト（Call1）用のmessages配列を作る。 */
+export function buildGradeEssayDraftMessages(
+  input: GradeEssayDraftInput,
+): { role: string; content: string }[] {
+  return [
+    { role: "system", content: GRADE_ESSAY_DRAFT_SYSTEM },
+    {
+      role: "user",
+      content: [
+        `【問題】\n${input.question}`,
+        `【採点観点】\n${input.axes.join(", ")}`,
+        `【観点別ルーブリック】\n${formatRubricHints(input.axes, input.rubricHints)}`,
+        `【記事抜粋】\n${input.excerpt}`,
+        `【利用者の解答】\n${input.answer}`,
+        "上記だけを根拠にスキーマ通りのJSONを出力してください。",
+      ].join("\n\n"),
+    },
+  ];
+}
+
+/** 小論文採点統合・検証（Call2）用のmessages配列を作る。 */
+export function buildGradeEssaySynthMessages(
+  input: GradeEssaySynthInput,
+): { role: string; content: string }[] {
+  return [
+    { role: "system", content: GRADE_ESSAY_SYNTH_SYSTEM },
+    {
+      role: "user",
+      content: [
+        `【問題】\n${input.question}`,
+        `【採点観点】\n${input.axes.join(", ")}`,
+        `【記事抜粋】\n${input.excerpt}`,
+        `【利用者の解答】\n${input.answer}`,
+        `【ドラフト採点】\n${input.draftJson}`,
+        "ドラフトを検証し、スキーマ通りのJSONを出力してください。",
+      ].join("\n\n"),
+    },
+  ];
+}
+
 export const RELATIONS_PROMPT_VERSION = "relations-v1";
 
 export const RELATIONS_SYSTEM = [

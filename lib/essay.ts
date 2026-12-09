@@ -1,7 +1,6 @@
 /**
  * Essay純粋部（クライアント安全: fetch/envなし）。
- * Task 1の範囲はkind→axes既定割付と記事抜粋の圧縮のみ。
- * 合計・満点・合否・保留判定はTask 2で追加する。
+ * kind→axes既定割付・記事抜粋の圧縮・採点集計（合計／満点／合否／保留判定）。
  */
 import type { EssayAxis, EssayKind } from "./schemas";
 
@@ -21,4 +20,24 @@ export function compressExcerpt(text: string, limit = 800): string {
   const trimmed = text.trim();
   if (trimmed.length <= limit) return trimmed;
   return trimmed.slice(0, limit).trimEnd();
+}
+
+/** 観点別素点の合計を返す。 */
+export function totalOf(scores: { score: number }[]): number {
+  return scores.reduce((sum, s) => sum + s.score, 0);
+}
+
+/** 満点を返す（観点数×4）。 */
+export function maxOf(axes: string[]): number {
+  return axes.length * 4;
+}
+
+/** 合格判定（平均2.0相当: max>0 かつ total/max>=0.5）。 */
+export function isPassingEssay(total: number, max: number): boolean {
+  return max > 0 && total / max >= 0.5;
+}
+
+/** 保留判定（draftとsynthで軸差≧2が1件でもあればtrue）。 */
+export function shouldHold(draft: number[], synth: number[]): boolean {
+  return draft.some((d, i) => Math.abs(d - (synth[i] ?? d)) >= 2);
 }
