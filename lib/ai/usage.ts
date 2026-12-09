@@ -21,7 +21,7 @@ export interface AiUsageDelta {
   /** 実測かどうか。falseなら推定。 */
   measured: boolean;
   articleId?: string;
-  kind: "analyze" | "quiz" | "grade" | "relations" | "ask" | "coach" | "terms" | "impacts" | "outlook";
+  kind: "analyze" | "quiz" | "grade" | "knowledge" | "relations" | "ask" | "coach" | "terms" | "impacts" | "outlook";
   at?: string;
 }
 

@@ -229,6 +229,36 @@ export const GradeEssaySchema = z.object({
 });
 export type GradeEssay = z.infer<typeof GradeEssaySchema>;
 
+/** 知識の具体例（provenance必須: article=記事記載、general=AI背景知識、inferred=AI推測）。 */
+const KnowledgeExampleSchema = z.object({
+  text: z.string().trim().min(1).max(300),
+  provenance: z.enum(PROVENANCE_VALUES),
+});
+
+/** 知識の解決策（merit-demerit付き）。 */
+const KnowledgeSolutionSchema = z.object({
+  text: z.string().trim().min(1).max(300),
+  merits: z.string().trim().min(1).max(300),
+  demerits: z.string().trim().min(1).max(300),
+});
+
+/**
+ * 知識自動蓄積（knowledge-v1）の出力契約。
+ * Task 6の `EssayKnowledgeEntry`（Dexie `essayKnowledge`／D1 `essay_knowledge`）と同型。
+ * 事実と推測の分離は `examples[].provenance` と `factVsInference` の記述で担保する。
+ */
+export const KnowledgeSchema = z.object({
+  themes: z.array(z.string().trim().min(1).max(200)).min(1).max(10),
+  problems: z.array(z.string().trim().min(1).max(300)).min(1).max(10),
+  causes: z.array(z.string().trim().min(1).max(300)).min(1).max(10),
+  fields: z.array(z.string().trim().min(1).max(100)).min(1).max(10),
+  examples: z.array(KnowledgeExampleSchema).min(1).max(10),
+  solutions: z.array(KnowledgeSolutionSchema).min(1).max(10),
+  transferable: z.array(z.string().trim().min(1).max(300)).min(1).max(10),
+  factVsInference: z.string().trim().min(1).max(1000),
+});
+export type Knowledge = z.infer<typeof KnowledgeSchema>;
+
 /** 関連の型6種（同一テーマ/因果/共通技術/社会影響/対立/歴史）。根拠文必須。 */
 export const RELATION_TYPES = [
   "同一テーマ",

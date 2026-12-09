@@ -46,7 +46,7 @@ export interface RouteChatOpts {
   maxTokens?: number;
   signal?: AbortSignal;
   timeoutMs?: number;
-  kind: "analyze" | "quiz" | "grade" | "relations" | "ask" | "coach" | "terms" | "impacts" | "outlook";
+  kind: "analyze" | "quiz" | "grade" | "knowledge" | "relations" | "ask" | "coach" | "terms" | "impacts" | "outlook";
 }
 
 /**

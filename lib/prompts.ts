@@ -188,6 +188,49 @@ export function buildQuizEssayMessages(
   ];
 }
 
+/** 知識自動蓄積の版。Task 7の知識routeのキャッシュキーに使う。 */
+export const KNOWLEDGE_PROMPT_VERSION = "knowledge-v1";
+
+export const KNOWLEDGE_SYSTEM = [
+  BASE_RULES,
+  '出力スキーマ: {"themes":string[],"problems":string[],"causes":string[],"fields":string[],"examples":[{"text":string,"provenance":("article"|"general"|"inferred")}],"solutions":[{"text":string,"merits":string,"demerits":string}],"transferable":string[],"factVsInference":string}',
+  "- themes: 記事のテーマを1〜10件。各件200字以内。",
+  "- problems: 記事が扱う社会問題を1〜10件。各件300字以内。",
+  "- causes: 社会問題の根本原因を1〜10件。各件300字以内。",
+  "- fields: 関連分野・キーワードを1〜10件。各件100字以内。",
+  "- examples: 具体例・根拠を1〜10件。各件300字以内。provenanceは必須（article=記事記載、general=AI背景知識、inferred=AI推測）。記事にない事実を記事内容としない。",
+  "- solutions: 解決策を1〜10件。各件300字以内。merits（利点）とdemerits（欠点・限界）を必ず両方書く。",
+  "- transferable: 他テーマへの応用・転用可能な視点を1〜10件。各件300字以内。",
+  "- factVsInference: 記事の事実（article）とAIの推測（inferred）を分離して1000字以内で明記する。事実と推測を混ぜない。確認できない事項は「確認できない」と書く。",
+  "- 入力は要点＋抜粋のみ（回答全文・記事全文は渡されない）。渡された範囲だけを根拠にし、範囲外の事実を補って根拠化しない。",
+].join("\n");
+
+export interface KnowledgeMessageInput {
+  excerpt: string;
+  summary: string;
+  points: string[];
+  answerPoints: string;
+}
+
+/** 知識生成用のmessages配列を作る（要点＋抜粋のみ。回答全文・記事全文は送らない）。 */
+export function buildKnowledgeMessages(
+  input: KnowledgeMessageInput,
+): { role: string; content: string }[] {
+  return [
+    { role: "system", content: KNOWLEDGE_SYSTEM },
+    {
+      role: "user",
+      content: [
+        `【記事抜粋】\n${input.excerpt}`,
+        `【確定済み要約】\n${input.summary}`,
+        `【確定済み要点】\n${input.points.map((p) => `- ${p}`).join("\n")}`,
+        `【回答要点】\n${input.answerPoints}`,
+        "上記だけを根拠にスキーマ通りのJSONを出力してください。",
+      ].join("\n\n"),
+    },
+  ];
+}
+
 export const ASK_PROMPT_VERSION = "ask-v1";
 export const COACH_PROMPT_VERSION = "coach-v1";
 
