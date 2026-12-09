@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import ConfirmDialog from "../../components/ConfirmDialog";
 import OllamaBadge from "../../components/OllamaBadge";
 import { useOllamaStatus } from "../../hooks/useOllamaStatus";
 import { getEnv } from "../../lib/env";
@@ -41,7 +42,7 @@ export default function SettingsPage() {
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [dataNotice, setDataNotice] = useState<string | null>(null);
-  const [confirmClear, setConfirmClear] = useState(false);
+  const [confirmClearOpen, setConfirmClearOpen] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const [aiModel, setAiModel] = useState<string>(DEFAULT_AI_MODEL);
@@ -338,16 +339,13 @@ export default function SettingsPage() {
   }
 
   async function handleClearAll() {
-    if (!confirmClear) {
-      setConfirmClear(true);
-      return;
-    }
     setDataNotice(null);
     try {
       await clearAllData();
-      setConfirmClear(false);
+      setConfirmClearOpen(false);
       setDataNotice("すべてのデータを削除しました。");
     } catch {
+      setConfirmClearOpen(false);
       setDataNotice("削除できませんでした。");
     }
   }
@@ -671,20 +669,11 @@ export default function SettingsPage() {
           />
           <button
             type="button"
-            onClick={() => void handleClearAll()}
+            onClick={() => setConfirmClearOpen(true)}
             className="rounded-lg border border-red-300 px-4 py-2 text-sm text-red-600 dark:border-red-800 dark:text-red-400"
           >
-            {confirmClear ? "本当に全削除する" : "全削除"}
+            全削除
           </button>
-          {confirmClear && (
-            <button
-              type="button"
-              onClick={() => setConfirmClear(false)}
-              className="rounded-lg border border-slate-300 px-4 py-2 text-sm dark:border-slate-700"
-            >
-              やめる
-            </button>
-          )}
         </div>
         {dataNotice && (
           <p role="status" className="text-sm">
@@ -692,6 +681,13 @@ export default function SettingsPage() {
           </p>
         )}
       </div>
+      <ConfirmDialog
+        open={confirmClearOpen}
+        message="すべてのデータを削除しますか？"
+        confirmLabel="全削除する"
+        onConfirm={() => void handleClearAll()}
+        onCancel={() => setConfirmClearOpen(false)}
+      />
     </section>
   );
 }
