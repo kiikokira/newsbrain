@@ -140,10 +140,13 @@ export default function Sidebar() {
       </nav>
 
       <div
-        className={`fixed inset-0 z-40 md:hidden ${
-          open ? "" : "pointer-events-none"
-        }`}
+        className={
+          open
+            ? "fixed inset-0 z-40 md:hidden"
+            : "fixed inset-0 z-40 md:hidden pointer-events-none"
+        }
         aria-hidden={!open}
+        inert={!open}
       >
         <div
           className={`absolute inset-0 bg-slate-900/50 transition-opacity duration-300 ease-out motion-reduce:transition-none ${
