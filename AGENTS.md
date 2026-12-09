@@ -21,4 +21,6 @@ Upgrade reminders emitted by this project's installed Next.js CLI during `next d
 - 機能の追加・変更をGitHub（`kiikokira/newsbrain` の `main`）に反映したら、必ずスマホ（公開サイト https://newsbrain.kiiko2641.workers.dev）にも反映する。
 - 手順：`npm test` → `npm run typecheck` → `npx opennextjs-cloudflare build` → `npx wrangler deploy`。成功したら公開URLで動作確認する。
 - 文書のみの変更（台帳・設計書など）でアプリ本体が変わらない場合はデプロイ不要。ただしGitHubへのpushは行う。
+- 適用範囲：どのセッション・どのエージェントでも必ずこのルールに従う。セッション終了時に「ローカルのみで完了」にしない。
+- アプリ本体の追加・変更は、そのセッション内で必ず「GitHubの `main` へpush → `npx opennextjs-cloudflare build` → `npx wrangler deploy` → 公開URLで動作確認」まで完了させる。完了メニュー（finishing-a-development-branch等）で停止せず、ユーザーが明示的に「ローカル止め」「pushしない」と指示した場合のみ中断する。
 - スマホ実機で確認できない項目は「未確認」と明記し、確認済みと偽らない。
