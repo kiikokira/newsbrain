@@ -320,7 +320,14 @@ export default function LibraryPage() {
         <div className="rounded-lg border border-slate-300 p-4 dark:border-slate-700">
           <h2 className="text-lg font-bold">{detail.title}</h2>
           <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            {detail.site ?? ""} {detail.url ?? ""}・保存 {formatDate(detail.savedAt)}
+            {detail.url ? (
+              <a href={detail.url} target="_blank" rel="noopener noreferrer" className="underline">
+                {detail.site || detail.url}
+              </a>
+            ) : (
+              <>{detail.site ?? ""} </>
+            )}
+            ・保存 {formatDate(detail.savedAt)}
           </p>
           {detail.summary && <p className="mt-3 text-sm">{detail.summary}</p>}
           {detail.excerpt.length > 0 && (
