@@ -57,4 +57,18 @@ describe("pwa home-screen icons", () => {
   ])("%s is %dx%d", (path, w, h) => {
     expect(pngSize(path)).toEqual({ width: w, height: h });
   });
+
+  it("layout metadata wires favicon + PNG fallbacks and apple-touch-icon", () => {
+    const src = readFileSync("app/layout.tsx", "utf8");
+    for (const ref of [
+      "/icons/icon.svg",
+      "/icons/icon-192.png",
+      "/icons/icon-512.png",
+      "/apple-touch-icon.png",
+    ]) {
+      expect(src).toContain(ref);
+    }
+    expect(src).toContain("apple:");
+    expect(src).not.toContain("maskable-512");
+  });
 });
