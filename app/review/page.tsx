@@ -18,6 +18,16 @@ import {
 } from "../../lib/srs";
 import { axesForKind } from "../../lib/essay";
 import {
+  advanceAfterAnswer,
+  advanceAfterSkip,
+  buildDueIds,
+  getCurrentId,
+  getProgress,
+  initSession,
+  isSessionComplete,
+  type ReviewSession,
+} from "../../lib/review-session";
+import {
   ESSAY_KINDS,
   KnowledgeSchema,
   type EssayKind,
@@ -231,6 +241,41 @@ export default function ReviewPage() {
     });
     return withDue.sort((a, b) => Number(b.due) - Number(a.due));
   }, [quizzes, eventByQuizId, attempts]);
+
+  const dueIds = useMemo(
+    () => buildDueIds(queue.map(({ quiz, due }) => ({ id: quiz.id, due }))),
+    [queue],
+  );
+  const [session, setSession] = useState<ReviewSession | null>(null);
+  useEffect(() => {
+    if (!loading && session === null) {
+      setSession(initSession(dueIds));
+    }
+  }, [loading, session, dueIds]);
+  const currentId = session ? getCurrentId(session) : null;
+  const current = currentId
+    ? (queue.find((q) => q.quiz.id === currentId) ?? null)
+    : null;
+  const progress = session ? getProgress(session) : null;
+  const complete = session ? isSessionComplete(session) : false;
+  const currentQuiz = current?.quiz ?? null;
+  const currentEvent = current?.event ?? null;
+  const currentDue = current?.due ?? false;
+  const currentResult = currentQuiz ? results[currentQuiz.id] : undefined;
+  const currentArticle = currentQuiz
+    ? (articleById.get(currentQuiz.articleId) ?? null)
+    : null;
+  const progressPercent =
+    progress && progress.total > 0
+      ? Math.round((progress.answered / progress.total) * 100)
+      : 0;
+  const completedNextDue =
+    progress && progress.total > 0
+      ? Object.values(results)
+          .map((r) => r.nextDueAt)
+          .filter((v) => typeof v === "string" && v !== "")
+          .sort()[0] ?? null
+      : null;
 
   async function gradeWithServer(
     answer: string,
@@ -594,82 +639,121 @@ async function saveKnowledgeForArticle(
         <p className="text-sm text-slate-600 dark:text-slate-300">
           まだ復習カードがありません。分析画面で記事を分析し、理解度問題を保存してください。
         </p>
-      ) : (
-        <ul className="flex flex-col gap-3">
-          {queue.map(({ quiz, event, due }) => {
-            const result = results[quiz.id];
-            const article = articleById.get(quiz.articleId);
-            return (
-              <li
-                key={quiz.id}
-                className="rounded-lg border border-slate-200 p-4 dark:border-slate-700"
-              >
+      ) : !loading && dueIds.length === 0 ? (
+        <div className="rounded-lg border border-slate-200 p-4 dark:border-slate-700">
+          <h2 className="text-lg font-bold">今日の復習は完了です</h2>
+          <p className="mt-2 text-sm text-slate-600 dark:text-slate-300">
+            期限前のカードはありません
+          </p>
+        </div>
+      ) : !loading && session && complete ? (
+        <div className="rounded-lg border border-slate-200 p-4 dark:border-slate-700">
+          <h2 className="text-lg font-bold">今日の復習は完了です</h2>
+          <p className="mt-2 text-sm">
+            {stats.total === 0
+              ? "まだ記録がありません"
+              : `${stats.correct}/${stats.total}問正解（正答率${stats.accuracy ?? 0}%）`}
+          </p>
+          {completedNextDue && (
+            <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+              次回 {formatDate(completedNextDue)}
+            </p>
+          )}
+        </div>
+      ) : !loading && session && !complete && current && progress && currentQuiz ? (
+        <>
+          <div className="rounded-lg border border-slate-200 p-3 text-sm dark:border-slate-700">
+            <p>
+              {progress.current} / {progress.total}問目
+            </p>
+            <div
+              className="mt-2 h-2 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800"
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={progress.total}
+              aria-valuenow={progress.answered}
+            >
+              <div
+                className="h-full bg-slate-900 dark:bg-slate-100"
+                style={{ width: `${progressPercent}%` }}
+              />
+            </div>
+            {progress.skippedPending > 0 && (
+              <p className="mt-1 text-slate-500 dark:text-slate-400">
+                あとで解く残り {progress.skippedPending}件
+              </p>
+            )}
+          </div>
+          <div
+            key={currentQuiz.id}
+            className="rounded-lg border border-slate-200 p-4 dark:border-slate-700"
+          >
                 <div className="flex flex-wrap items-center gap-2 text-xs">
                   <span className="rounded-full border border-slate-300 px-2 py-0.5 dark:border-slate-600">
-                    {quiz.type === "essay" ? essayKindLabel(quiz.kind) : typeLabel(quiz.type)}
+                    {currentQuiz.type === "essay" ? essayKindLabel(currentQuiz.kind) : typeLabel(currentQuiz.type)}
                   </span>
-                  {due ? (
+                  {currentDue ? (
                     <span className="rounded-full bg-amber-100 px-2 py-0.5 text-amber-900 dark:bg-amber-900 dark:text-amber-100">
                       復習のタイミングです
                     </span>
                   ) : (
-                    event && (
+                    currentEvent && (
                       <span className="text-slate-500 dark:text-slate-400">
-                        次回 {formatDate(event.dueAt)}
+                        次回 {formatDate(currentEvent.dueAt)}
                       </span>
                     )
                   )}
-                  {article && (
+                  {currentArticle && (
                     <span className="text-slate-500 dark:text-slate-400">
-                      {article.title}
+                      {currentArticle.title}
                     </span>
                   )}
                 </div>
-                <p className="mt-2 font-medium">{quiz.question}</p>
-                {quiz.type === "essay" ? (
+                <p className="mt-2 font-medium">{currentQuiz.question}</p>
+                {currentQuiz.type === "essay" ? (
                   <label className="mt-2 flex flex-col gap-1 text-sm">
                     <span>あなたの解答（2000字以内）</span>
                     <textarea
-                      value={answers[quiz.id] ?? ""}
+                      value={answers[currentQuiz.id] ?? ""}
                       onChange={(e) =>
                         setAnswers((prev) => ({
                           ...prev,
-                          [quiz.id]: e.target.value,
+                          [currentQuiz.id]: e.target.value,
                         }))
                       }
                       rows={6}
                       maxLength={2000}
                       placeholder="根拠・理由・具体策を含めて書いてください"
-                      aria-label={`解答（${quiz.id}）`}
+                      aria-label={`解答（${currentQuiz.id}）`}
                       className="rounded-lg border border-slate-300 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-900"
                     />
                   </label>
                 ) : (
                   <>
-                {quiz.type === "choice" &&
-                  quiz.choices !== undefined &&
-                  quiz.choices.length >= 2 && (
+                {currentQuiz.type === "choice" &&
+                  currentQuiz.choices !== undefined &&
+                  currentQuiz.choices.length >= 2 && (
                     <fieldset className="mt-2">
                       <legend className="text-sm text-slate-600 dark:text-slate-300">
                         選択肢から1つ選んでください
                       </legend>
                       <div className="mt-1 flex flex-col gap-1">
-                        {quiz.choices.map((choice) => (
+                        {currentQuiz.choices.map((choice) => (
                           <label
                             key={choice}
                             className="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-300 px-3 py-1 text-sm dark:border-slate-700"
                           >
                             <input
                               type="radio"
-                              name={`answer-${quiz.id}`}
+                              name={`answer-${currentQuiz.id}`}
                               value={choice}
                               checked={
-                                (answers[quiz.id] ?? "") === choice
+                                (answers[currentQuiz.id] ?? "") === choice
                               }
                               onChange={() =>
                                 setAnswers((prev) => ({
                                   ...prev,
-                                  [quiz.id]: choice,
+                                  [currentQuiz.id]: choice,
                                 }))
                               }
                             />
@@ -679,17 +763,17 @@ async function saveKnowledgeForArticle(
                       </div>
                     </fieldset>
                   )}
-                {quiz.type === "truefalse" && (
+                {currentQuiz.type === "truefalse" && (
                   <div className="mt-2 flex gap-2">
                     {(["○", "×"] as const).map((mark) => {
-                      const selected = (answers[quiz.id] ?? "") === mark;
+                      const selected = (answers[currentQuiz.id] ?? "") === mark;
                       return (
                         <button
                           key={mark}
                           type="button"
                           aria-pressed={selected}
                           onClick={() =>
-                            setAnswers((prev) => ({ ...prev, [quiz.id]: mark }))
+                            setAnswers((prev) => ({ ...prev, [currentQuiz.id]: mark }))
                           }
                           className={`rounded-lg border px-3 py-1 text-sm ${
                             selected
@@ -703,77 +787,91 @@ async function saveKnowledgeForArticle(
                     })}
                   </div>
                 )}
-                {quiz.type !== "essay" &&
+                {currentQuiz.type !== "essay" &&
                   !(
-                    quiz.type === "choice" &&
-                    quiz.choices !== undefined &&
-                    quiz.choices.length >= 2
+                    currentQuiz.type === "choice" &&
+                    currentQuiz.choices !== undefined &&
+                    currentQuiz.choices.length >= 2
                   ) && (
                   <label className="mt-2 flex flex-col gap-1 text-sm">
                     <span>あなたの解答</span>
                     <input
                       type="text"
-                      value={answers[quiz.id] ?? ""}
+                      value={answers[currentQuiz.id] ?? ""}
                       onChange={(e) =>
                         setAnswers((prev) => ({
                           ...prev,
-                          [quiz.id]: e.target.value,
+                          [currentQuiz.id]: e.target.value,
                         }))
                       }
                       placeholder={
-                        quiz.type === "truefalse"
+                        currentQuiz.type === "truefalse"
                           ? "○ か × で答えてください"
                           : "解答を入力してください"
                       }
-                      aria-label={`解答（${quiz.id}）`}
+                      aria-label={`解答（${currentQuiz.id}）`}
                       className="rounded-lg border border-slate-300 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-900"
                     />
                   </label>
                 )}
                   </>
                 )}
-                <div className="mt-2">
-                  <button
-                    type="button"
-                    onClick={() => void handleAnswer(quiz)}
-                    disabled={grading[quiz.id] === true}
-                    className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900"
-                  >
-                    {grading[quiz.id] === true
-                      ? quiz.type === "essay"
-                        ? "採点中…（2段階目）"
-                        : "採点中…"
-                      : "回答する"}
-                  </button>
-                </div>
-                {result && result.kind === "old" && (
+                {!currentResult && (
+                  <div className="mt-2 flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleAnswer(currentQuiz)}
+                      disabled={grading[currentQuiz.id] === true}
+                      className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900"
+                    >
+                      {grading[currentQuiz.id] === true
+                        ? currentQuiz.type === "essay"
+                          ? "採点中…（2段階目）"
+                          : "採点中…"
+                        : "回答する"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSession((s) =>
+                          s ? advanceAfterSkip(s, currentQuiz.id) : s,
+                        )
+                      }
+                      disabled={grading[currentQuiz.id] === true}
+                      className="rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium disabled:opacity-50 dark:border-slate-700"
+                    >
+                      あとで解く
+                    </button>
+                  </div>
+                )}
+                {currentResult && currentResult.kind === "old" && (
                   <div
                     role="status"
                     className="mt-2 rounded-lg bg-slate-100 p-3 text-sm dark:bg-slate-800"
                   >
                     <p className="font-medium">
-                      {result.correct
-                        ? `正解（${result.score}点）`
-                        : `不正解（${result.score}点）`}
+                      {currentResult.correct
+                        ? `正解（${currentResult.score}点）`
+                        : `不正解（${currentResult.score}点）`}
                     </p>
-                    <p className="mt-1">{result.reason}</p>
+                    <p className="mt-1">{currentResult.reason}</p>
                     <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                      次回 {formatDate(result.nextDueAt)}
-                      {result.strictFallback ? "（厳密判定による予備採点）" : ""}
+                      次回 {formatDate(currentResult.nextDueAt)}
+                      {currentResult.strictFallback ? "（厳密判定による予備採点）" : ""}
                     </p>
                   </div>
                 )}
-                {result && result.kind === "essay" && (
+                {currentResult && currentResult.kind === "essay" && (
                   <div
                     role="status"
                     className="mt-2 rounded-lg bg-slate-100 p-3 text-sm dark:bg-slate-800"
                   >
                     <p className="font-medium">
-                      {result.hold
-                        ? `採点保留（${result.total}/${result.max}点・参考値）`
-                        : result.pass
-                          ? `総合 ${result.total}/${result.max}点（合格目安）`
-                          : `総合 ${result.total}/${result.max}点（もう一歩）`}
+                      {currentResult.hold
+                        ? `採点保留（${currentResult.total}/${currentResult.max}点・参考値）`
+                        : currentResult.pass
+                          ? `総合 ${currentResult.total}/${currentResult.max}点（合格目安）`
+                          : `総合 ${currentResult.total}/${currentResult.max}点（もう一歩）`}
                     </p>
                     <table className="mt-2 w-full border-collapse text-sm">
                       <thead>
@@ -784,7 +882,7 @@ async function saveKnowledgeForArticle(
                         </tr>
                       </thead>
                       <tbody>
-                        {result.axisScores.map((s) => (
+                        {currentResult.axisScores.map((s) => (
                           <tr
                             key={s.axis}
                             className="border-t border-slate-200 dark:border-slate-700"
@@ -799,30 +897,44 @@ async function saveKnowledgeForArticle(
                         ))}
                       </tbody>
                     </table>
-                    <p className="mt-2">良かった点：{result.strengths}</p>
-                    <p className="mt-1">改善点：{result.improvements}</p>
-                    <p className="mt-1">改善方法：{result.howToImprove}</p>
-                    <p className="mt-1">深掘り視点：{result.deeper}</p>
-                    <p className="mt-1">改善参考例：{result.improvedExample}</p>
+                    <p className="mt-2">良かった点：{currentResult.strengths}</p>
+                    <p className="mt-1">改善点：{currentResult.improvements}</p>
+                    <p className="mt-1">改善方法：{currentResult.howToImprove}</p>
+                    <p className="mt-1">深掘り視点：{currentResult.deeper}</p>
+                    <p className="mt-1">改善参考例：{currentResult.improvedExample}</p>
                     <p className="mt-1">
-                      信頼度：{confidenceLabel(result.confidence)}
-                      {result.hold && result.holdReason
-                        ? `・保留：${result.holdReason}`
+                      信頼度：{confidenceLabel(currentResult.confidence)}
+                      {currentResult.hold && currentResult.holdReason
+                        ? `・保留：${currentResult.holdReason}`
                         : ""}
                     </p>
                     <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
                       AIによる練習用評価であり、SFC公式基準・合否予測ではありません。
                     </p>
                     <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                      次回 {formatDate(result.nextDueAt)}
+                      次回 {formatDate(currentResult.nextDueAt)}
                     </p>
                   </div>
                 )}
-              </li>
-            );
-          })}
-        </ul>
-      )}
+                {currentResult && (
+                  <div className="mt-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSession((s) =>
+                          s ? advanceAfterAnswer(s, currentQuiz.id) : s,
+                        )
+                      }
+                      disabled={grading[currentQuiz.id] === true}
+                      className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900"
+                    >
+                      次の問題へ
+                    </button>
+                  </div>
+                )}
+          </div>
+        </>
+      ) : null}
     </section>
   );
 }
