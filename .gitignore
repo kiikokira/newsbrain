@@ -18,3 +18,6 @@ cloudflare-env.d.ts
 # env / secrets (never commit)
 .env*.local
 .dev.vars
+
+# local working copy of the PWA icon source photo (see scripts/generate-icons.mjs)
+source-earth.jpg
