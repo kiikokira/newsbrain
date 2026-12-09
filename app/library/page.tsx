@@ -12,7 +12,7 @@ import {
 import { exportJSON, importJSON, ensureSeeded, db, type EssayKnowledgeEntry } from "../../lib/db";
 import { listCategories } from "../../lib/repo/settings";
 import type { Article } from "../../lib/validate";
-import { toggleSelectedId } from "../../lib/library-ui";
+import { toggleSelectedId, nextPendingDeleteId, isConfirmingDelete } from "../../lib/library-ui";
 
 function formatDate(iso: string): string {
   try {
@@ -37,6 +37,7 @@ export default function LibraryPage() {
   const [sort, setSort] = useState<ArticleSort>("newest");
   const [favOnly, setFavOnly] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
   const [detail, setDetail] = useState<Article | null>(null);
   const [knowledge, setKnowledge] = useState<EssayKnowledgeEntry | null>(null);
   const [memo, setMemo] = useState("");
@@ -96,7 +97,6 @@ export default function LibraryPage() {
   }
 
   async function handleDelete(id: string) {
-    if (!window.confirm("この記事を削除しますか？")) return;
     try {
       await deleteArticle(id);
       setArticles((prev) => prev.filter((a) => a.id !== id));
@@ -105,8 +105,10 @@ export default function LibraryPage() {
         setSelectedId(null);
         setKnowledge(null);
       }
+      setPendingDeleteId(null);
       setNotice("削除しました。");
     } catch {
+      setPendingDeleteId(null);
       setNotice("削除できませんでした。");
     }
   }
@@ -275,13 +277,35 @@ export default function LibraryPage() {
                 >
                   {a.fav ? "★" : "☆"}
                 </button>
-                <button
-                  type="button"
-                  onClick={() => void handleDelete(a.id)}
-                  className="shrink-0 rounded-lg border border-slate-300 px-2 py-1 text-xs dark:border-slate-700"
-                >
-                  削除
-                </button>
+                {isConfirmingDelete(pendingDeleteId, a.id) ? (
+                  <span className="flex shrink-0 items-center gap-1 text-xs">
+                    <span>本当に削除しますか？</span>
+                    <button
+                      type="button"
+                      onClick={() => void handleDelete(a.id)}
+                      aria-label="削除を実行する"
+                      className="rounded-lg border border-slate-300 px-2 py-1 dark:border-slate-700"
+                    >
+                      はい
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPendingDeleteId(null)}
+                      aria-label="削除をやめる"
+                      className="rounded-lg border border-slate-300 px-2 py-1 dark:border-slate-700"
+                    >
+                      いいえ
+                    </button>
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setPendingDeleteId(nextPendingDeleteId(pendingDeleteId, a.id))}
+                    className="shrink-0 rounded-lg border border-slate-300 px-2 py-1 text-xs dark:border-slate-700"
+                  >
+                    削除
+                  </button>
+                )}
               </div>
             </li>
           ))}
