@@ -1,7 +1,10 @@
 import { describe, it, expect } from "vitest";
 import {
   GRADE_PASS_SCORE,
+  accuracyExcludingHold,
+  holdDueAt,
   intervalDaysForLevel,
+  isHoldAttempt,
   nextLevel,
   nextReview,
   gradeStrict,
@@ -58,5 +61,29 @@ describe("srs", () => {
   });
   it("pass threshold is 70", () => {
     expect(GRADE_PASS_SCORE).toBe(70);
+  });
+  it("保留は正答率に含めない", () => {
+    const attempts = [{ correct: true, hold: false }, { correct: false, hold: true }];
+    expect(accuracyExcludingHold(attempts)).toBe(100);
+  });
+  it("保留はSRSを進めない", () => {
+    expect(nextLevel(2, false)).toBe(1); // 既存
+    // holdは呼び出し側でlevel不変＋翌日据置（helperで担保）
+    expect(isHoldAttempt({ correct: false, hold: true })).toBe(true);
+    expect(isHoldAttempt({ correct: true, hold: false })).toBe(false);
+    expect(isHoldAttempt({ correct: true })).toBe(false);
+    expect(
+      holdDueAt(new Date("2026-01-01T00:00:00.000Z")).toISOString().slice(0, 10),
+    ).toBe("2026-01-02");
+  });
+  it("保留のみ・空は正答率なし", () => {
+    expect(accuracyExcludingHold([])).toBe(null);
+    expect(accuracyExcludingHold([{ correct: false, hold: true }])).toBe(null);
+    expect(
+      accuracyExcludingHold([
+        { correct: true },
+        { correct: false },
+      ]),
+    ).toBe(50);
   });
 });

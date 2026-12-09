@@ -87,3 +87,38 @@ export function gradeStrict(userAnswer: string, expected: string): boolean {
 export function isPassingScore(score: number): boolean {
   return Number.isFinite(score) && score >= GRADE_PASS_SCORE;
 }
+
+/**
+ * 保留判定。`hold === true` のみ保留（correct値に依存しない）。
+ * 旧レコード（hold欠損）・nullは保留ではない。
+ */
+export function isHoldAttempt(
+  attempt: { hold?: boolean; correct?: boolean } | null | undefined,
+): boolean {
+  return attempt?.hold === true;
+}
+
+/**
+ * 保留（hold:true）を除外した正答率（0〜100の整数・四捨五入）。
+ * 評価対象が0件（空・保留のみ）のときは null。
+ */
+export function accuracyExcludingHold(
+  attempts: { correct: boolean; hold?: boolean }[],
+): number | null {
+  const scored = attempts.filter((a) => !isHoldAttempt(a));
+  if (scored.length === 0) return null;
+  const correct = scored.filter((a) => a.correct).length;
+  return Math.round((correct / scored.length) * 100);
+}
+
+/**
+ * 保留時の次回復習日（level不変・翌日据置）。
+ * `now` は変更しない（新しいDateを返す）。
+ */
+export function holdDueAt(now: Date): Date {
+  const base =
+    now instanceof Date && !Number.isNaN(now.getTime())
+      ? now.getTime()
+      : Date.now();
+  return new Date(base + DAY_MS);
+}

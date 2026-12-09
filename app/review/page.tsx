@@ -9,24 +9,63 @@ import {
 } from "../../lib/db";
 import {
   GRADE_PASS_SCORE,
+  accuracyExcludingHold,
   gradeStrict,
+  holdDueAt,
+  isHoldAttempt,
   nextLevel,
   nextReview,
 } from "../../lib/srs";
+import { axesForKind } from "../../lib/essay";
+import {
+  ESSAY_KINDS,
+  KnowledgeSchema,
+  type EssayKind,
+} from "../../lib/schemas";
 
 interface ArticleLite {
   id: string;
   title: string;
   category?: string;
+  excerpt: string[];
+  summary?: string;
+  points?: string[];
 }
 
-interface GradeResult {
+interface OldGradeResult {
+  kind: "old";
   correct: boolean;
   score: number;
   reason: string;
   nextDueAt: string;
   strictFallback: boolean;
 }
+
+interface EssayAxisScore {
+  axis: string;
+  score: number;
+  reason: string;
+  quote?: string;
+}
+
+interface EssayGradeResult {
+  kind: "essay";
+  total: number;
+  max: number;
+  pass: boolean;
+  axisScores: EssayAxisScore[];
+  strengths: string;
+  improvements: string;
+  howToImprove: string;
+  deeper: string;
+  improvedExample: string;
+  confidence: "high" | "medium" | "low";
+  hold: boolean;
+  holdReason?: string;
+  nextDueAt: string;
+}
+
+type GradeResult = OldGradeResult | EssayGradeResult;
 
 function makeId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
@@ -45,6 +84,43 @@ function typeLabel(type: string): string {
   if (type === "truefalse") return "○×";
   if (type === "short") return "記述";
   return type;
+}
+
+/** essay種別バッジ（問題発見／多角分析／解決策）。旧バッジは旧typeのみ残す。 */
+function essayKindLabel(kind: string | undefined): string {
+  if (kind === "discovery") return "問題発見";
+  if (kind === "analysis") return "多角分析";
+  if (kind === "proposal") return "解決策";
+  return "小論文";
+}
+
+function isEssayKind(value: unknown): value is EssayKind {
+  return (
+    typeof value === "string" &&
+    (ESSAY_KINDS as readonly string[]).includes(value)
+  );
+}
+
+/** essayカード判定（type:"essay"＋kind付き。旧カードは旧表示のまま）。 */
+function isEssayQuiz(quiz: QuizEntry): boolean {
+  return quiz.type === "essay" && isEssayKind(quiz.kind);
+}
+
+function axisLabel(axis: string): string {
+  if (axis === "essence") return "本質把握";
+  if (axis === "logic") return "論理";
+  if (axis === "multi") return "多角視点";
+  if (axis === "originality") return "発想";
+  if (axis === "evidence") return "具体性・根拠";
+  if (axis === "solution") return "解決策の質";
+  return axis;
+}
+
+function confidenceLabel(confidence: string): string {
+  if (confidence === "high") return "高";
+  if (confidence === "medium") return "中";
+  if (confidence === "low") return "低";
+  return confidence;
 }
 
 export default function ReviewPage() {
@@ -76,6 +152,9 @@ export default function ReviewPage() {
           id: a.id,
           title: a.title,
           category: a.category,
+          excerpt: a.excerpt ?? [],
+          summary: a.summary,
+          points: a.points,
         })),
       );
     } catch {
@@ -106,9 +185,11 @@ export default function ReviewPage() {
   }, [events]);
 
   const stats = useMemo(() => {
-    const total = attempts.length;
-    const correct = attempts.filter((a) => a.correct).length;
-    const accuracy = total === 0 ? null : Math.round((correct / total) * 100);
+    // 保留（hold:true）は正答率・苦手分野から除外する（correct値に依存しない）。
+    const scored = attempts.filter((a) => !isHoldAttempt(a));
+    const total = scored.length;
+    const correct = scored.filter((a) => a.correct).length;
+    const accuracy = accuracyExcludingHold(attempts);
     const now = Date.now();
     let due = 0;
     for (const q of quizzes) {
@@ -119,9 +200,9 @@ export default function ReviewPage() {
         due += 1;
       }
     }
-    // 苦手分野: 記事ごとの正答率が低い順に最大3件
+    // 苦手分野: 記事ごとの正答率が低い順に最大3件（保留は除外）
     const byArticle = new Map<string, { total: number; correct: number }>();
-    for (const a of attempts) {
+    for (const a of scored) {
       const entry = byArticle.get(a.articleId) ?? { total: 0, correct: 0 };
       entry.total += 1;
       if (a.correct) entry.correct += 1;
@@ -184,10 +265,214 @@ export default function ReviewPage() {
     return { score, reason };
   }
 
+interface EssayGradeResponse {
+  total: number;
+  max: number;
+  pass: boolean;
+  axisScores: EssayAxisScore[];
+  strengths: string;
+  improvements: string;
+  howToImprove: string;
+  deeper: string;
+  improvedExample: string;
+  confidence: "high" | "medium" | "low";
+  hold: boolean;
+  holdReason?: string;
+}
+
+/**
+ * essay採点（draft→synthの2 calls）。厳密一致でもAI採点する。
+ * 通信失敗時はthrowし、呼び出し側はattemptを書かない。
+ */
+async function gradeEssayWithServer(
+  answer: string,
+  quiz: QuizEntry,
+  excerpt: string,
+): Promise<EssayGradeResponse> {
+  const kind = quiz.kind as EssayKind;
+  const axes =
+    Array.isArray(quiz.axes) && quiz.axes.length >= 3 && quiz.axes.length <= 4
+      ? quiz.axes
+      : axesForKind(kind);
+  const res = await fetch("/api/analyze/grade", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      type: "essay",
+      answer: answer.slice(0, 2000),
+      question: quiz.question,
+      kind,
+      axes,
+      rubricHints: quiz.rubricHints ?? {},
+      excerpt,
+    }),
+  });
+  const data: unknown = await res.json().catch(() => null);
+  if (!res.ok) {
+    const message =
+      typeof data === "object" && data !== null && "message" in data
+        ? String((data as { message: unknown }).message)
+        : "確認できない";
+    throw new Error(message);
+  }
+  const o = (
+    typeof data === "object" && data !== null
+      ? data
+      : {}
+  ) as Record<string, unknown>;
+  const total = Number(o.total);
+  const max = Number(o.max);
+  if (!Number.isFinite(total) || !Number.isFinite(max) || !Array.isArray(o.axisScores)) {
+    throw new Error("確認できない");
+  }
+  const axisScores: EssayAxisScore[] = (o.axisScores as unknown[]).map((s) => {
+    const r = (
+      typeof s === "object" && s !== null ? s : {}
+    ) as Record<string, unknown>;
+    return {
+      axis: String(r.axis ?? ""),
+      score: Number(r.score ?? 0),
+      reason: String(r.reason ?? ""),
+      ...(typeof r.quote === "string" && r.quote !== "" ? { quote: r.quote } : {}),
+    };
+  });
+  const confidence =
+    o.confidence === "high" || o.confidence === "medium" || o.confidence === "low"
+      ? o.confidence
+      : "medium";
+  return {
+    total,
+    max,
+    pass: o.pass === true,
+    axisScores,
+    strengths: String(o.strengths ?? ""),
+    improvements: String(o.improvements ?? ""),
+    howToImprove: String(o.howToImprove ?? ""),
+    deeper: String(o.deeper ?? ""),
+    improvedExample: String(o.improvedExample ?? ""),
+    confidence,
+    hold: o.hold === true,
+    ...(typeof o.holdReason === "string" && o.holdReason !== ""
+      ? { holdReason: o.holdReason }
+      : {}),
+  };
+}
+
+/**
+ * 知識自動蓄積のfire-and-forget呼出し＋Dexie保存。
+ * 要点（回答要点≤400字）＋抜粋＋要約のみ送信（回答全文・記事全文の再送なし）。
+ * 失敗時は黙って捨てる（復習の採点結果に影響させない）。
+ */
+async function saveKnowledgeForArticle(
+  article: ArticleLite,
+  answer: string,
+): Promise<void> {
+  const excerpt = (article.excerpt ?? []).join("\n").trim();
+  const summary = (article.summary ?? "").trim();
+  const points = (article.points ?? []).filter((p) => p.trim() !== "");
+  const answerPoints = answer.trim().slice(0, 400);
+  if (excerpt === "" || summary === "" || points.length === 0 || answerPoints === "") {
+    return;
+  }
+  const res = await fetch("/api/analyze/knowledge", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ excerpt, summary, points, answerPoints }),
+  });
+  if (!res.ok) return;
+  const data: unknown = await res.json().catch(() => null);
+  const parsed = KnowledgeSchema.safeParse(data);
+  if (!parsed.success) return;
+  await db.essayKnowledge.put({
+    id: `knowledge-${article.id}`,
+    articleId: article.id,
+    ...parsed.data,
+    updatedAt: new Date().toISOString(),
+  });
+}
+
+  async function handleEssayAnswer(quiz: QuizEntry, answer: string) {
+    setGrading((prev) => ({ ...prev, [quiz.id]: true }));
+    setNotice(null);
+    try {
+      const article = articleById.get(quiz.articleId);
+      const excerpt = (article?.excerpt ?? []).join("\n");
+      let graded: EssayGradeResponse;
+      try {
+        graded = await gradeEssayWithServer(answer, quiz, excerpt);
+      } catch {
+        // 通信完全失敗時は attempt を書かない
+        setNotice("採点できませんでした。もう一度お試しください。");
+        return;
+      }
+      const hold = graded.hold;
+      const pass = graded.pass;
+      const currentLevel = eventByQuizId.get(quiz.id)?.level ?? 1;
+      // 保留時はlevel不変・due翌日据置。合格／不合格は従来通りSRSを進める。
+      const level = hold ? currentLevel : nextLevel(currentLevel, pass);
+      const dueAt = (
+        hold ? holdDueAt(new Date()) : nextReview(new Date(), currentLevel, pass)
+      ).toISOString();
+      const at = new Date().toISOString();
+      const scaled =
+        graded.max > 0 ? Math.round((graded.total / graded.max) * 100) : 0;
+      const attempt: AttemptEntry = {
+        id: makeId("attempt"),
+        quizId: quiz.id,
+        articleId: quiz.articleId,
+        correct: pass,
+        score: scaled,
+        reason: hold ? (graded.holdReason ?? "採点保留です。") : graded.strengths,
+        at,
+        hold,
+        total: graded.total,
+        max: graded.max,
+        confidence: graded.confidence,
+      };
+      const event: LearnEvent = {
+        id: `learn-${quiz.id}`,
+        articleId: quiz.articleId,
+        kind: "review",
+        dueAt,
+        level,
+      };
+      await db.transaction("rw", [db.attempts, db.learnEvents], async () => {
+        await db.attempts.put(attempt);
+        await db.learnEvents.put(event);
+      });
+      setAttempts((prev) => [...prev, attempt]);
+      setEvents((prev) => {
+        const rest = prev.filter((e) => e.id !== event.id);
+        return [...rest, event];
+      });
+      setResults((prev) => ({
+        ...prev,
+        [quiz.id]: { kind: "essay", ...graded, nextDueAt: dueAt },
+      }));
+      setNotice(
+        hold
+          ? `採点保留です。${graded.holdReason ?? ""}次回 ${formatDate(dueAt)} に見直しましょう。`
+          : pass
+            ? `合格目安です（${graded.total}/${graded.max}点）。次回は ${formatDate(dueAt)} に復習します。`
+            : `もう一歩です（${graded.total}/${graded.max}点）。明日もう一度復習しましょう（次回 ${formatDate(dueAt)}）。`,
+      );
+      if (article) {
+        // 採点完了後（合格／不合格／保留、通信失敗除く）に1回だけ呼ぶ
+        void saveKnowledgeForArticle(article, answer).catch(() => {});
+      }
+    } finally {
+      setGrading((prev) => ({ ...prev, [quiz.id]: false }));
+    }
+  }
+
   async function handleAnswer(quiz: QuizEntry) {
     const answer = (answers[quiz.id] ?? "").trim();
     if (answer === "") {
       setNotice("解答を入力してください。");
+      return;
+    }
+    if (isEssayQuiz(quiz)) {
+      await handleEssayAnswer(quiz, answer);
       return;
     }
     setGrading((prev) => ({ ...prev, [quiz.id]: true }));
@@ -252,7 +537,7 @@ export default function ReviewPage() {
       });
       setResults((prev) => ({
         ...prev,
-        [quiz.id]: { correct, score, reason, nextDueAt: dueAt, strictFallback },
+        [quiz.id]: { kind: "old", correct, score, reason, nextDueAt: dueAt, strictFallback },
       }));
       setNotice(
         correct
@@ -321,7 +606,7 @@ export default function ReviewPage() {
               >
                 <div className="flex flex-wrap items-center gap-2 text-xs">
                   <span className="rounded-full border border-slate-300 px-2 py-0.5 dark:border-slate-600">
-                    {typeLabel(quiz.type)}
+                    {quiz.type === "essay" ? essayKindLabel(quiz.kind) : typeLabel(quiz.type)}
                   </span>
                   {due ? (
                     <span className="rounded-full bg-amber-100 px-2 py-0.5 text-amber-900 dark:bg-amber-900 dark:text-amber-100">
@@ -341,6 +626,26 @@ export default function ReviewPage() {
                   )}
                 </div>
                 <p className="mt-2 font-medium">{quiz.question}</p>
+                {quiz.type === "essay" ? (
+                  <label className="mt-2 flex flex-col gap-1 text-sm">
+                    <span>あなたの解答（2000字以内）</span>
+                    <textarea
+                      value={answers[quiz.id] ?? ""}
+                      onChange={(e) =>
+                        setAnswers((prev) => ({
+                          ...prev,
+                          [quiz.id]: e.target.value,
+                        }))
+                      }
+                      rows={6}
+                      maxLength={2000}
+                      placeholder="根拠・理由・具体策を含めて書いてください"
+                      aria-label={`解答（${quiz.id}）`}
+                      className="rounded-lg border border-slate-300 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-900"
+                    />
+                  </label>
+                ) : (
+                  <>
                 {quiz.type === "choice" &&
                   quiz.choices !== undefined &&
                   quiz.choices.length >= 2 && (
@@ -398,11 +703,12 @@ export default function ReviewPage() {
                     })}
                   </div>
                 )}
-                {!(
-                  quiz.type === "choice" &&
-                  quiz.choices !== undefined &&
-                  quiz.choices.length >= 2
-                ) && (
+                {quiz.type !== "essay" &&
+                  !(
+                    quiz.type === "choice" &&
+                    quiz.choices !== undefined &&
+                    quiz.choices.length >= 2
+                  ) && (
                   <label className="mt-2 flex flex-col gap-1 text-sm">
                     <span>あなたの解答</span>
                     <input
@@ -424,6 +730,8 @@ export default function ReviewPage() {
                     />
                   </label>
                 )}
+                  </>
+                )}
                 <div className="mt-2">
                   <button
                     type="button"
@@ -431,10 +739,14 @@ export default function ReviewPage() {
                     disabled={grading[quiz.id] === true}
                     className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900"
                   >
-                    {grading[quiz.id] === true ? "採点中…" : "回答する"}
+                    {grading[quiz.id] === true
+                      ? quiz.type === "essay"
+                        ? "採点中…（2段階目）"
+                        : "採点中…"
+                      : "回答する"}
                   </button>
                 </div>
-                {result && (
+                {result && result.kind === "old" && (
                   <div
                     role="status"
                     className="mt-2 rounded-lg bg-slate-100 p-3 text-sm dark:bg-slate-800"
@@ -448,6 +760,61 @@ export default function ReviewPage() {
                     <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
                       次回 {formatDate(result.nextDueAt)}
                       {result.strictFallback ? "（厳密判定による予備採点）" : ""}
+                    </p>
+                  </div>
+                )}
+                {result && result.kind === "essay" && (
+                  <div
+                    role="status"
+                    className="mt-2 rounded-lg bg-slate-100 p-3 text-sm dark:bg-slate-800"
+                  >
+                    <p className="font-medium">
+                      {result.hold
+                        ? `採点保留（${result.total}/${result.max}点・参考値）`
+                        : result.pass
+                          ? `総合 ${result.total}/${result.max}点（合格目安）`
+                          : `総合 ${result.total}/${result.max}点（もう一歩）`}
+                    </p>
+                    <table className="mt-2 w-full border-collapse text-sm">
+                      <thead>
+                        <tr className="text-left text-xs text-slate-500 dark:text-slate-400">
+                          <th className="py-1 pr-2">観点</th>
+                          <th className="py-1 pr-2">点数</th>
+                          <th className="py-1">理由</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {result.axisScores.map((s) => (
+                          <tr
+                            key={s.axis}
+                            className="border-t border-slate-200 dark:border-slate-700"
+                          >
+                            <td className="py-1 pr-2">{axisLabel(s.axis)}</td>
+                            <td className="py-1 pr-2">{s.score}/4</td>
+                            <td className="py-1">
+                              {s.reason}
+                              {s.quote ? `（引用「${s.quote}」）` : ""}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                    <p className="mt-2">良かった点：{result.strengths}</p>
+                    <p className="mt-1">改善点：{result.improvements}</p>
+                    <p className="mt-1">改善方法：{result.howToImprove}</p>
+                    <p className="mt-1">深掘り視点：{result.deeper}</p>
+                    <p className="mt-1">改善参考例：{result.improvedExample}</p>
+                    <p className="mt-1">
+                      信頼度：{confidenceLabel(result.confidence)}
+                      {result.hold && result.holdReason
+                        ? `・保留：${result.holdReason}`
+                        : ""}
+                    </p>
+                    <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                      AIによる練習用評価であり、SFC公式基準・合否予測ではありません。
+                    </p>
+                    <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                      次回 {formatDate(result.nextDueAt)}
                     </p>
                   </div>
                 )}

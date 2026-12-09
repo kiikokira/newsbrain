@@ -9,7 +9,7 @@ import {
   updateMemo,
   type ArticleSort,
 } from "../../lib/repo/articles";
-import { exportJSON, importJSON, ensureSeeded } from "../../lib/db";
+import { exportJSON, importJSON, ensureSeeded, db, type EssayKnowledgeEntry } from "../../lib/db";
 import { listCategories } from "../../lib/repo/settings";
 import type { Article } from "../../lib/validate";
 
@@ -21,6 +21,13 @@ function formatDate(iso: string): string {
   }
 }
 
+function provenanceLabel(provenance: string): string {
+  if (provenance === "article") return "記事記載";
+  if (provenance === "general") return "背景知識";
+  if (provenance === "inferred") return "AI推測";
+  return provenance;
+}
+
 export default function LibraryPage() {
   const [articles, setArticles] = useState<Article[]>([]);
   const [categories, setCategories] = useState<string[]>([]);
@@ -30,6 +37,7 @@ export default function LibraryPage() {
   const [favOnly, setFavOnly] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<Article | null>(null);
+  const [knowledge, setKnowledge] = useState<EssayKnowledgeEntry | null>(null);
   const [memo, setMemo] = useState("");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -65,6 +73,12 @@ export default function LibraryPage() {
       const a = await getArticle(id);
       setDetail(a);
       setMemo(a?.memo ?? "");
+      try {
+        const kb = await db.essayKnowledge.where("articleId").equals(id).first();
+        setKnowledge(kb ?? null);
+      } catch {
+        setKnowledge(null);
+      }
     } catch {
       setNotice("詳細を読み込めませんでした。");
     }
@@ -88,6 +102,7 @@ export default function LibraryPage() {
       if (detail?.id === id) {
         setDetail(null);
         setSelectedId(null);
+        setKnowledge(null);
       }
       setNotice("削除しました。");
     } catch {
@@ -283,6 +298,74 @@ export default function LibraryPage() {
               ))}
             </div>
           )}
+          {knowledge && (
+            <div className="mt-4 rounded-lg bg-slate-100 p-3 text-sm dark:bg-slate-800">
+              <h3 className="font-bold">知識（AIによる整理・練習用）</h3>
+              {knowledge.themes.length > 0 && (
+                <p className="mt-2">テーマ：{knowledge.themes.join("／")}</p>
+              )}
+              {knowledge.problems.length > 0 && (
+                <div className="mt-2">
+                  <p className="font-medium">社会問題</p>
+                  <ul className="list-disc pl-5">
+                    {knowledge.problems.map((p, i) => (
+                      <li key={i}>{p}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {knowledge.causes.length > 0 && (
+                <div className="mt-2">
+                  <p className="font-medium">根本原因</p>
+                  <ul className="list-disc pl-5">
+                    {knowledge.causes.map((c, i) => (
+                      <li key={i}>{c}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {knowledge.fields.length > 0 && (
+                <p className="mt-2">関連分野：{knowledge.fields.join("／")}</p>
+              )}
+              {knowledge.examples.length > 0 && (
+                <div className="mt-2">
+                  <p className="font-medium">具体例・根拠</p>
+                  <ul className="list-disc pl-5">
+                    {knowledge.examples.map((e, i) => (
+                      <li key={i}>
+                        {e.text}（{provenanceLabel(e.provenance)}）
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {knowledge.solutions.length > 0 && (
+                <div className="mt-2">
+                  <p className="font-medium">解決策</p>
+                  <ul className="list-disc pl-5">
+                    {knowledge.solutions.map((s, i) => (
+                      <li key={i}>
+                        {s.text}（利点：{s.merits}／欠点・限界：{s.demerits}）
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {knowledge.transferable.length > 0 && (
+                <div className="mt-2">
+                  <p className="font-medium">他テーマへの応用</p>
+                  <ul className="list-disc pl-5">
+                    {knowledge.transferable.map((t, i) => (
+                      <li key={i}>{t}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {knowledge.factVsInference !== "" && (
+                <p className="mt-2">事実と推測の分離：{knowledge.factVsInference}</p>
+              )}
+            </div>
+          )}
           <label className="mt-4 flex flex-col gap-1 text-sm">
             <span className="font-medium">メモ</span>
             <textarea
@@ -306,6 +389,7 @@ export default function LibraryPage() {
               onClick={() => {
                 setDetail(null);
                 setSelectedId(null);
+                setKnowledge(null);
               }}
               className="rounded-lg border border-slate-300 px-4 py-2 text-sm dark:border-slate-700"
             >
