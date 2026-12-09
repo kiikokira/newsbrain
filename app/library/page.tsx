@@ -11,7 +11,7 @@ import {
 } from "../../lib/repo/articles";
 import { exportJSON, importJSON, ensureSeeded, db, type EssayKnowledgeEntry } from "../../lib/db";
 import { listCategories } from "../../lib/repo/settings";
-import type { Article } from "../../lib/validate";
+import { isSafeHttpUrl, type Article } from "../../lib/validate";
 import { toggleSelectedId, nextPendingDeleteId, isConfirmingDelete } from "../../lib/library-ui";
 
 function formatDate(iso: string): string {
@@ -157,6 +157,10 @@ export default function LibraryPage() {
       setNotice("取り込めませんでした。ファイル形式を確認してください。");
     }
   }
+
+  const detailExcerptOmitted =
+    detail?.excerptTotalChars !== undefined &&
+    detail.excerptTotalChars > detail.excerpt.join("").length;
 
   return (
     <section className="flex flex-col gap-4">
@@ -316,7 +320,14 @@ export default function LibraryPage() {
         <div className="rounded-lg border border-slate-300 p-4 dark:border-slate-700">
           <h2 className="text-lg font-bold">{detail.title}</h2>
           <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            {detail.site ?? ""} {detail.url ?? ""}・保存 {formatDate(detail.savedAt)}
+            {detail.url && isSafeHttpUrl(detail.url) ? (
+              <a href={detail.url} target="_blank" rel="noopener noreferrer" className="underline">
+                {detail.site || detail.url}
+              </a>
+            ) : (
+              <>{detail.site ?? ""} </>
+            )}
+            ・保存 {formatDate(detail.savedAt)}
           </p>
           {detail.summary && <p className="mt-3 text-sm">{detail.summary}</p>}
           {detail.excerpt.length > 0 && (
@@ -329,6 +340,12 @@ export default function LibraryPage() {
                   {ex}
                 </blockquote>
               ))}
+              {detailExcerptOmitted && (
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  抜粋ここまで（以下省略）。続きは元記事でお読みください。全{detail.excerptTotalChars}字
+                  {detail.publishedAt && ` 公開日 ${formatDate(detail.publishedAt)}`}
+                </p>
+              )}
             </div>
           )}
           {knowledge && (

@@ -44,6 +44,7 @@ export interface AnalyzeAndSaveInput {
   site?: string;
   url?: string;
   publishedAt?: string | null;
+  totalChars?: number;
   model?: string;
   category?: string;
 }
@@ -437,6 +438,7 @@ export function useAnalyze() {
           analyzedAt,
           category: input.category,
           excerpt: buildExcerpts(text),
+          excerptTotalChars: input.totalChars ?? flat.length,
           summary: r.overview.summary,
           points: [...r.overview.points],
           background: r.overview.background,

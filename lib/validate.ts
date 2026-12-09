@@ -27,6 +27,7 @@ export const ArticleSchema = z.object({
   updatedAt: z.string().min(1),
   category: z.string().trim().min(1),
   excerpt: z.array(z.string().max(EXCERPT_CHARS)).max(EXCERPT_COUNT).default([]),
+  excerptTotalChars: z.number().int().nonnegative().optional(),
   summary: z.string().optional(),
   points: z.array(z.string()).max(5).optional(),
   background: z.string().optional(),
@@ -34,6 +35,11 @@ export const ArticleSchema = z.object({
   memo: z.string().max(MEMO_MAX).default(""),
 });
 export type Article = z.infer<typeof ArticleSchema>;
+
+/** 保存URLをリンクにしてよいか（http/httpsのみ。javascript:等の実行可能スキームを弾く）。 */
+export function isSafeHttpUrl(url: string): boolean {
+  return /^https?:\/\//i.test(url.trim());
+}
 
 export const EXPORT_VERSION = 1;
 
