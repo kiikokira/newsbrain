@@ -49,6 +49,10 @@ export default function AnalyzePage() {
   const [quizCount, setQuizCount] = useState<number | null>(null);
   const [redisplayError, setRedisplayError] = useState<string | null>(null);
 
+  const savedExcerptOmitted =
+    saved?.excerptTotalChars !== undefined &&
+    saved.excerptTotalChars > saved.excerpt.join("").length;
+
   async function handleFetch() {
     const target = url.trim();
     if (target === "" || fetching) return;
@@ -106,6 +110,7 @@ export default function AnalyzePage() {
       site: tab === "url" ? meta?.site || undefined : undefined,
       url: tab === "url" ? url.trim() || undefined : undefined,
       publishedAt: tab === "url" ? (meta?.publishedAt ?? null) : null,
+      totalChars: tab === "url" ? meta?.chars : undefined,
       model: model.trim() !== "" ? model.trim() : undefined,
     });
     if (result) {
@@ -358,6 +363,20 @@ export default function AnalyzePage() {
                   {ex}
                 </blockquote>
               ))}
+              {savedExcerptOmitted && (
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  抜粋ここまで（以下省略）。続きは元記事でお読みください。全{saved.excerptTotalChars}字
+                  {saved.url && (
+                    <>
+                      {" "}
+                      <a href={saved.url} target="_blank" rel="noopener noreferrer" className="underline">
+                        {saved.site || saved.url}
+                      </a>
+                    </>
+                  )}
+                  {saved.publishedAt && ` 公開日 ${formatDateTime(saved.publishedAt)}`}
+                </p>
+              )}
             </div>
           )}
         </div>

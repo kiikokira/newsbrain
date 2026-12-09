@@ -27,6 +27,7 @@ export const ArticleSchema = z.object({
   updatedAt: z.string().min(1),
   category: z.string().trim().min(1),
   excerpt: z.array(z.string().max(EXCERPT_CHARS)).max(EXCERPT_COUNT).default([]),
+  excerptTotalChars: z.number().int().nonnegative().optional(),
   summary: z.string().optional(),
   points: z.array(z.string()).max(5).optional(),
   background: z.string().optional(),

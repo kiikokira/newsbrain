@@ -23,6 +23,7 @@ export interface SaveArticleInput {
   analyzedAt?: string;
   category?: string;
   excerpt?: string[];
+  excerptTotalChars?: number;
   summary?: string;
   points?: string[];
   background?: string;
