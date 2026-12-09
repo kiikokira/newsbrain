@@ -2,7 +2,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
-import { QuizSchema } from "../lib/schemas";
+import { QuizEssaySchema } from "../lib/schemas";
 import {
   QUIZ_SOURCE_LIMIT,
   buildQuizSourceText,
@@ -26,26 +26,38 @@ const overview = {
   provenance: ["article", "general", "inferred"] as ("article" | "general" | "inferred")[],
 };
 
-const validQuizPayload = {
+const validQuizEssayPayload = {
   questions: [
     {
-      type: "choice",
-      question: "記事の要点として正しいものはどれか。",
-      choices: ["選択肢A", "選択肢B"],
-      answer: "選択肢A",
-      explanation: "記事の要点に基づく解説である。",
+      kind: "discovery",
+      question: "この記事の本質的な問題は何か、根拠とともに述べよ。",
+      axes: ["essence", "logic", "evidence"],
+      rubricHints: {
+        essence: "記事の本質を捉えているか",
+        logic: "主張と理由が対応しているか",
+        evidence: "記事の具体例を根拠にしているか",
+      },
     },
     {
-      type: "truefalse",
-      question: "記事は事実を断定している。",
-      answer: "×",
-      explanation: "推測であるため誤りという解説である。",
+      kind: "analysis",
+      question: "この記事の出来事を多角的に分析し、異なる立場の見方を述べよ。",
+      axes: ["essence", "multi", "evidence"],
+      rubricHints: {
+        essence: "中心論点を外していないか",
+        multi: "複数視点から検討しているか",
+        evidence: "具体的な根拠があるか",
+      },
     },
     {
-      type: "short",
-      question: "記事の背景を一言で述べよ。",
-      answer: "確認できない",
-      explanation: "記事に根拠がない場合の解説である。",
+      kind: "proposal",
+      question: "この記事の課題に対する解決策を具体的に提案せよ。",
+      axes: ["essence", "logic", "evidence", "solution"],
+      rubricHints: {
+        essence: "課題の本質に対応しているか",
+        logic: "提案の筋道が通っているか",
+        evidence: "根拠に基づく提案か",
+        solution: "実現可能性を検討しているか",
+      },
     },
   ],
 };
@@ -112,25 +124,41 @@ describe("quiz autosave shape", () => {
     expect(long.length).toBeLessThanOrEqual(3000);
   });
 
-  it("maps quiz questions to QuizEntry + LearnEvent(learn-quizId, quiz, level1, tomorrow)", () => {
-    const parsed = QuizSchema.safeParse(validQuizPayload);
+  it("3000字超でも予算内に収まる", () => {
+    expect(
+      buildQuizSourceText({
+        summary: "a".repeat(2000),
+        points: ["b".repeat(2000)],
+        background: "c".repeat(2000),
+        provenance: ["article"],
+      } as never).length,
+    ).toBeLessThanOrEqual(3000);
+  });
+
+  it("essay 3問のみ保存し旧型を出さない", () => {
+    const parsed = QuizEssaySchema.safeParse(validQuizEssayPayload);
     expect(parsed.success).toBe(true);
     if (!parsed.success) return;
     const before = Date.now();
     const { quizzes, events } = toQuizRecords("a1", parsed.data, new Date(before));
     expect(quizzes).toHaveLength(3);
-    expect(events).toHaveLength(3);
+    expect(quizzes.every((q) => q.type === "essay")).toBe(true);
     const ids = new Set(quizzes.map((q) => q.id));
     expect(ids.size).toBe(3);
     for (const q of quizzes) {
       expect(q.articleId).toBe("a1");
       expect(q.id.startsWith("quiz-")).toBe(true);
-      expect(["choice", "truefalse", "short"]).toContain(q.type);
     }
-    const choice = quizzes.find((q) => q.type === "choice");
-    expect(choice?.choices).toEqual(["選択肢A", "選択肢B"]);
-    const tf = quizzes.find((q) => q.type === "truefalse");
-    expect(tf?.choices).toBeUndefined();
+    const kinds = quizzes.map((q) => q.kind).sort();
+    expect(kinds).toEqual(["analysis", "discovery", "proposal"]);
+    for (const q of quizzes) {
+      expect(Array.isArray(q.axes)).toBe(true);
+      expect(q.axes!.length).toBeGreaterThanOrEqual(3);
+      expect(q.axes!.length).toBeLessThanOrEqual(4);
+      expect(typeof q.rubricHints).toBe("object");
+    }
+    const discovery = quizzes.find((q) => q.kind === "discovery");
+    expect(discovery?.axes).toEqual(["essence", "logic", "evidence"]);
     for (const e of events) {
       expect(e.id.startsWith("learn-")).toBe(true);
       expect(e.articleId).toBe("a1");
@@ -146,10 +174,20 @@ describe("quiz autosave shape", () => {
     }
   });
 
-  it("rejects fake quiz results (each type required, no fabrication)", () => {
-    expect(QuizSchema.safeParse({}).success).toBe(false);
+  it("rejects fake quiz results (no fabrication)", () => {
+    expect(QuizEssaySchema.safeParse({}).success).toBe(false);
     expect(
-      QuizSchema.safeParse({ questions: [validQuizPayload.questions[0]] }).success,
+      QuizEssaySchema.safeParse({ questions: [validQuizEssayPayload.questions[0]] }).success,
+    ).toBe(false);
+    // 旧型(choice/truefalse/short)はessayとして受け付けない
+    expect(
+      QuizEssaySchema.safeParse({
+        questions: [
+          { type: "choice", question: "Q", choices: ["A", "B"], answer: "A", explanation: "E" },
+          { type: "truefalse", question: "Q", answer: "○", explanation: "E" },
+          { type: "short", question: "Q", answer: "A", explanation: "E" },
+        ],
+      }).success,
     ).toBe(false);
   });
 });
@@ -166,7 +204,7 @@ describe("fetchAndSaveQuizzes", () => {
 
   it("calls /api/analyze/quiz once and bulkPuts quizzes + learnEvents", async () => {
     const fetchMock = vi.fn(async () =>
-      new Response(JSON.stringify(validQuizPayload), { status: 200 }),
+      new Response(JSON.stringify(validQuizEssayPayload), { status: 200 }),
     );
     vi.stubGlobal("fetch", fetchMock);
     const quizPut = vi.spyOn(db.quizzes, "bulkPut").mockResolvedValue(undefined as never);
@@ -187,6 +225,9 @@ describe("fetchAndSaveQuizzes", () => {
     expect(eventPut).toHaveBeenCalledTimes(1);
     const savedQuizzes = quizPut.mock.calls[0][0] as unknown[];
     expect(savedQuizzes).toHaveLength(3);
+    for (const q of savedQuizzes as { type: string }[]) {
+      expect(q.type).toBe("essay");
+    }
     vi.unstubAllGlobals();
   });
 
@@ -238,7 +279,7 @@ describe("analyzeAndSave integration (article preservation)", () => {
   }
 
   it("quiz-200 → quizCount 3 + article kept", async () => {
-    stubOverviewAndQuiz(new Response(JSON.stringify(validQuizPayload), { status: 200 }));
+    stubOverviewAndQuiz(new Response(JSON.stringify(validQuizEssayPayload), { status: 200 }));
     const quizPut = vi.mocked(db.quizzes.bulkPut);
     const eventPut = vi.mocked(db.learnEvents.bulkPut);
 
@@ -288,7 +329,7 @@ describe("analyzeAndSave integration (article preservation)", () => {
         return new Response(JSON.stringify({ ...overview, fromCache: false }), { status: 200 });
       }
       if (u.includes("/api/analyze/quiz")) {
-        return new Response(JSON.stringify(validQuizPayload), { status: 200 });
+        return new Response(JSON.stringify(validQuizEssayPayload), { status: 200 });
       }
       throw new Error(`unexpected fetch: ${u}`);
     });

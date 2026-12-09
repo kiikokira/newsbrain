@@ -1,5 +1,5 @@
 /**
- * サーバー専用: 理解度問題生成（choice/truefalse/shortの各型1問以上）。
+ * サーバー専用: 小論文問題生成（essay 3問のみ・kind付き）。
  * 通信は lib/ollama-server の共有ヘルパー chatOllama に集約し、
  * 直接fetchしない。同時実行1（サーバー内ミューテックス）、
  * 前方chunk優先、24hキャッシュ、format:"json"＋Zod検証＋修復再試行1回。
@@ -27,9 +27,14 @@ import { cacheGet, cacheKey, cacheSet, hashArticle } from "../../../../lib/cache
 import {
   QUIZ_PROMPT_VERSION,
   STAGE_RETRY_SUFFIX,
-  buildQuizMessages,
+  buildQuizEssayMessages,
 } from "../../../../lib/prompts";
-import { QuizSchema, type Quiz } from "../../../../lib/schemas";
+import {
+  ESSAY_AXES,
+  ESSAY_KINDS,
+  QuizEssaySchema,
+  type QuizEssay,
+} from "../../../../lib/schemas";
 
 export const OLLAMA_DOWN_MESSAGE =
   "Ollamaに接続できません。Ollamaを起動してから、もう一度お試しください。";
@@ -51,8 +56,8 @@ export function inputBudgetChars(contextLen: number): number {
   return Math.max(1500, (contextLen - NUM_PREDICT - 500) * 2);
 }
 
-function extractJson(text: string): unknown {
-  const raw = text.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
+function extractJson(text: unknown): unknown {
+  const raw = String(text).trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
   const start = raw.indexOf("{");
   const end = raw.lastIndexOf("}");
   if (start < 0 || end <= start) throw new Error("JSONとして読めませんでした");
@@ -81,19 +86,19 @@ async function chatContent(
   });
 }
 
-/** 理解度問題を1段階で実行する。JSON崩れ時は修復再試行1回のみ。 */
+/** 小論文問題を1段階で実行する。JSON崩れ時は修復再試行1回のみ。 */
 async function runQuiz(
   messages: ChatOllamaMessage[],
   opts: StageCall,
-): Promise<Quiz> {
+): Promise<QuizEssay> {
   const first = await chatContent(messages, opts);
   try {
-    const parsed = QuizSchema.safeParse(extractJson(first));
+    const parsed = QuizEssaySchema.safeParse(extractJson(first));
     if (parsed.success) return parsed.data;
   } catch {
     // 正規化パースへ
   }
-  const norm1 = normalizeQuizText(first);
+  const norm1 = normalizeQuizEssayText(first);
   if (norm1) return norm1;
   const second = await chatContent(
     [
@@ -104,23 +109,24 @@ async function runQuiz(
     opts,
   );
   try {
-    const parsed = QuizSchema.safeParse(extractJson(second));
+    const parsed = QuizEssaySchema.safeParse(extractJson(second));
     if (parsed.success) return parsed.data;
   } catch {
     // 正規化パースへ
   }
-  const norm2 = normalizeQuizText(second);
+  const norm2 = normalizeQuizEssayText(second);
   if (norm2) return norm2;
   throw new Error(UNKNOWN_MESSAGE);
 }
 
 /**
- * AIの表記ゆれを吸収してQuizへ正規化する。
- * 〇/◯→○、✕/✖→×の丸め、choice回答の前後空白の丸めを行い、
- * 仕様（各型1問以上・choice回答は選択肢と一致）を満たすものだけ残す。
+ * AIの表記ゆれを吸収してQuizEssayへ正規化する。
+ * kind/axesの前後空白を丸め、question≦300字・rubricHints≦200字／観点に切り詰め、
+ * essay以外の旧型（choice/truefalse/short）は捨てる。
+ * 3問・kind被り2件までの仕様を満たすものだけ残す。
  * 満たせないものは捨てる（偽の問題は作らない）。
  */
-function normalizeQuizText(text: string): Quiz | null {
+function normalizeQuizEssayText(text: string): QuizEssay | null {
   let raw: unknown;
   try {
     raw = extractJson(text);
@@ -130,32 +136,42 @@ function normalizeQuizText(text: string): Quiz | null {
   if (typeof raw !== "object" || raw === null) return null;
   const list = (raw as { questions?: unknown }).questions;
   if (!Array.isArray(list)) return null;
-  const out: Quiz["questions"] = [];
+  const out: QuizEssay["questions"] = [];
   for (const q of list.slice(0, 10)) {
     if (typeof q !== "object" || q === null) continue;
     const o = q as Record<string, unknown>;
-    const type = typeof o.type === "string" ? o.type.trim() : "";
-    if (type !== "choice" && type !== "truefalse" && type !== "short") continue;
-    const question = typeof o.question === "string" ? o.question.trim().slice(0, 300) : "";
-    let answer = typeof o.answer === "string" ? o.answer.trim().slice(0, 300) : "";
-    const explanation = typeof o.explanation === "string" ? o.explanation.trim().slice(0, 600) : "";
-    if (question === "" || answer === "" || explanation === "") continue;
-    if (type === "choice") {
-      if (!Array.isArray(o.choices)) continue;
-      const choices = (o.choices as unknown[])
-        .filter((c): c is string => typeof c === "string" && c.trim() !== "")
-        .map((c) => c.trim().slice(0, 200));
-      if (choices.length < 2 || !choices.includes(answer)) continue;
-      out.push({ type, question, choices, answer, explanation });
-    } else if (type === "truefalse") {
-      const norm = answer.replace(/[〇◯]/g, "○").replace(/[✕✖✗xX]/g, "×");
-      if (norm !== "○" && norm !== "×") continue;
-      out.push({ type, question, answer: norm, explanation });
-    } else {
-      out.push({ type, question, answer, explanation });
+    const kind = typeof o.kind === "string" ? o.kind.trim() : "";
+    if (!(ESSAY_KINDS as readonly string[]).includes(kind)) continue;
+    const question =
+      typeof o.question === "string" ? o.question.trim().slice(0, 300) : "";
+    if (question === "") continue;
+    if (!Array.isArray(o.axes)) continue;
+    const axes = [...new Set(
+      (o.axes as unknown[])
+        .filter((a): a is string => typeof a === "string")
+        .map((a) => a.trim())
+        .filter((a) => (ESSAY_AXES as readonly string[]).includes(a)),
+    )].slice(0, 4);
+    if (axes.length < 3) continue;
+    const hintsRaw =
+      typeof o.rubricHints === "object" && o.rubricHints !== null
+        ? (o.rubricHints as Record<string, unknown>)
+        : {};
+    const rubricHints: Record<string, string> = {};
+    for (const axis of axes) {
+      const hint = hintsRaw[axis];
+      if (typeof hint !== "string" || hint.trim() === "") continue;
+      rubricHints[axis] = hint.trim().slice(0, 200);
     }
+    if (axes.some((axis) => typeof rubricHints[axis] !== "string")) continue;
+    out.push({
+      kind: kind as QuizEssay["questions"][number]["kind"],
+      question,
+      axes: axes as QuizEssay["questions"][number]["axes"],
+      rubricHints: rubricHints as QuizEssay["questions"][number]["rubricHints"],
+    });
   }
-  const parsed = QuizSchema.safeParse({ questions: out });
+  const parsed = QuizEssaySchema.safeParse({ questions: out });
   return parsed.success ? parsed.data : null;
 }
 
@@ -197,24 +213,25 @@ export async function POST(request: Request) {
   const primary = pickPrimaryChunks(chunks).join("\n\n").slice(0, inputBudgetChars(env.contextLen));
 
   const key = cacheKey(hashArticle(text), model, QUIZ_PROMPT_VERSION);
-  const cached = cacheGet<Quiz>(key);
+  const cached = cacheGet<QuizEssay>(key);
   if (cached) return NextResponse.json({ ...cached, fromCache: true });
 
   try {
-    const result = await withSlot(async (): Promise<Quiz> => {
+    const result = await withSlot(async (): Promise<QuizEssay> => {
       const opts: StageCall = {
         model,
         contextLen: env.contextLen,
         signal: request.signal,
       };
-      const data = await runQuiz(buildQuizMessages(primary), opts);
+      const data = await runQuiz(buildQuizEssayMessages(primary), opts);
       return {
         questions: data.questions.map((q) => ({
-          type: q.type,
+          kind: q.kind,
           question: q.question.slice(0, 300),
-          ...(q.choices ? { choices: q.choices.map((c) => c.slice(0, 200)) } : {}),
-          answer: q.answer.slice(0, 300),
-          explanation: q.explanation.slice(0, 600),
+          axes: [...q.axes],
+          rubricHints: Object.fromEntries(
+            Object.entries(q.rubricHints).map(([axis, hint]) => [axis, hint.slice(0, 200)]),
+          ) as QuizEssay["questions"][number]["rubricHints"],
         })),
       };
     });

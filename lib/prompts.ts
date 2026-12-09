@@ -137,11 +137,7 @@ export const QUIZ_ESSAY_SYSTEM = [
   "- 無理なAI結び付け禁止: 記事と関係のないAI・テクノロジーへのこじつけを求めない。記事のテーマに即した問いにする。",
 ].join("\n");
 
-/**
- * @deprecated 旧5問生成は停止した。Task 4で route が buildQuizEssayMessages へ移行するまでの
- * コンパイル互換用エイリアス。旧 choice/truefalse/short 生成文面は削除済み。
- */
-export const QUIZ_SYSTEM = QUIZ_ESSAY_SYSTEM;
+/** 小論文問題生成用のmessages配列を作る。 */
 
 /** 用語ステージ用のmessages配列を作る（当該用語のみ再生成）。 */
 export function buildTermsMessages(
@@ -190,16 +186,6 @@ export function buildQuizEssayMessages(
       content: `【記事抜粋】\n${source}\n\n上記だけを根拠にスキーマ通りのJSONを出力してください。3問ともessay形式(kind付き)にしてください。`,
     },
   ];
-}
-
-/**
- * @deprecated 旧5問生成は停止した。Task 4で route が buildQuizEssayMessages へ移行するまでの
- * コンパイル互換用エイリアス。
- */
-export function buildQuizMessages(
-  chunk: string,
-): { role: string; content: string }[] {
-  return buildQuizEssayMessages(chunk);
 }
 
 export const ASK_PROMPT_VERSION = "ask-v1";

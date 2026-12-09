@@ -55,6 +55,12 @@ export interface QuizEntry {
   /** choice型の選択肢。旧データには無いため任意。 */
   choices?: string[];
   answer: string;
+  /** essay問題の種別（discovery/analysis/proposal）。旧カードには無いため任意。 */
+  kind?: string;
+  /** essay問題の採点観点。旧カードには無いため任意。 */
+  axes?: string[];
+  /** essay問題の観点別ルーブリック。旧カードには無いため任意。 */
+  rubricHints?: Record<string, string>;
 }
 
 export interface AttemptEntry {

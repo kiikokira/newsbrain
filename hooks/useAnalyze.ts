@@ -8,8 +8,8 @@
  * analyzeAndSaveで分析→保存（公開日/分析日/保存日時を分離）を一括する。
  */
 import { useCallback, useRef, useState } from "react";
-import type { Overview, Quiz } from "../lib/schemas";
-import { QuizSchema } from "../lib/schemas";
+import type { Overview, QuizEssay } from "../lib/schemas";
+import { QuizEssaySchema } from "../lib/schemas";
 import { db, type EdgeEntry, type LearnEvent, type QuizEntry } from "../lib/db";
 import { CANDIDATE_THRESHOLD } from "../lib/graph";
 import { buildExcerpts, dedupeKey } from "../lib/cache";
@@ -161,10 +161,10 @@ function makeQuizId(articleId: string, index: number): string {
   return `quiz-${Date.now()}-${index}-${rand}`;
 }
 
-/** Quiz検証済みデータをQuizEntry＋LearnEventに写す（1問1レコード）。 */
+/** Essay検証済みデータをQuizEntry＋LearnEventに写す（1問1レコード・essay 3問のみ）。 */
 export function toQuizRecords(
   articleId: string,
-  quiz: Quiz,
+  quiz: QuizEssay,
   now: Date = new Date(),
 ): { quizzes: QuizEntry[]; events: LearnEvent[] } {
   const dueAt = new Date(now.getTime() + 86_400_000).toISOString();
@@ -175,10 +175,14 @@ export function toQuizRecords(
     quizzes.push({
       id: quizId,
       articleId,
-      type: q.type,
+      type: "essay",
       question: q.question,
-      ...(q.choices ? { choices: [...q.choices] } : {}),
-      answer: q.answer,
+      kind: q.kind,
+      axes: [...q.axes],
+      rubricHints: { ...q.rubricHints },
+      // essay問題自体に正解は無い。旧QuizEntry.answerは必須のため空文字で保持し、
+      // ルーブリックはkind/axes/rubricHints列に保存する（answerには入れない）。
+      answer: "",
     });
     events.push({
       id: `learn-${quizId}`,
@@ -192,7 +196,7 @@ export function toQuizRecords(
 }
 
 /**
- * 最終文で `/api/analyze/quiz` を1回呼び、QuizSchema検証後に
+ * 最終文で `/api/analyze/quiz` を1回呼び、QuizEssaySchema検証後に
  * db.quizzes＋db.learnEventsへ保存する。失敗時は投げる（呼び出し側で
  * 記事温存＋quizCount:0にする）。ブラウザからOllama直呼びはしない。
  */
@@ -222,7 +226,7 @@ export async function fetchAndSaveQuizzes(
         : "確認できない";
     throw new Error(message || "確認できない");
   }
-  const parsed = QuizSchema.safeParse(data);
+  const parsed = QuizEssaySchema.safeParse(data);
   if (!parsed.success) throw new Error("確認できない");
   const { quizzes, events } = toQuizRecords(articleId, parsed.data);
   if (quizzes.length === 0) return 0;
