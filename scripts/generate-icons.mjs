@@ -3,10 +3,17 @@
 // Steps: center square crop -> resize. Maskable gets ~10% padding per side
 // on a background sampled from the source image edge (dark navy).
 import { fileURLToPath } from "node:url";
+import { existsSync } from "node:fs";
 import sharp from "sharp";
 
 const SRC = fileURLToPath(new URL("../source-earth.jpg", import.meta.url));
 const OUT = (p) => fileURLToPath(new URL(`../${p}`, import.meta.url));
+
+if (!existsSync(SRC)) {
+  throw new Error(
+    "source photo not found at ./source-earth.jpg (canonical: 画像保存/S__40247298.jpg). Place the earth photo there, then rerun node scripts/generate-icons.mjs",
+  );
+}
 
 const meta = await sharp(SRC).metadata();
 if (!meta.width || !meta.height) throw new Error("cannot read source dimensions");
