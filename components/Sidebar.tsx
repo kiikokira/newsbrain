@@ -139,19 +139,28 @@ export default function Sidebar() {
         </ul>
       </nav>
 
-      {open && (
-        <div className="fixed inset-0 z-40 md:hidden">
-          <div
-            className="absolute inset-0 bg-slate-900/50"
-            onClick={() => setOpen(false)}
-            aria-hidden
-          />
-          <div className="absolute left-0 top-0 h-full w-64 bg-white p-4 shadow-xl dark:bg-slate-950">
-            <div className="mb-4 text-base font-bold">NewsBrain</div>
-            <NavLinks onNavigate={() => setOpen(false)} />
-          </div>
+      <div
+        className={`fixed inset-0 z-40 md:hidden ${
+          open ? "" : "pointer-events-none"
+        }`}
+        aria-hidden={!open}
+      >
+        <div
+          className={`absolute inset-0 bg-slate-900/50 transition-opacity duration-300 ease-out motion-reduce:transition-none ${
+            open ? "opacity-100" : "opacity-0 pointer-events-none"
+          }`}
+          onClick={() => setOpen(false)}
+          aria-hidden
+        />
+        <div
+          className={`absolute left-0 top-0 h-full w-64 bg-white p-4 shadow-xl dark:bg-slate-950 transition-transform duration-300 ease-out motion-reduce:transition-none ${
+            open ? "translate-x-0" : "-translate-x-full"
+          }`}
+        >
+          <div className="mb-4 text-base font-bold">NewsBrain</div>
+          <NavLinks onNavigate={() => setOpen(false)} />
         </div>
-      )}
+      </div>
 
       <aside className="hidden h-screen w-60 shrink-0 flex-col gap-4 border-r border-slate-200 bg-white p-4 md:flex dark:border-slate-800 dark:bg-slate-950">
         <div className="px-1 text-lg font-bold">NewsBrain</div>
