@@ -8,7 +8,10 @@
  */
 
 /** 文末とみなす区切り。 */
-const SENTENCE_ENDS = ["。", "！", "？", "!", "?", "\n"];
+const SENTENCE_ENDS = ["。", "！", "？", "!", "?"];
+
+/** 区切り文字の直後に続く閉じ括弧・閉じ引用符（「引用。」の」など）。区切りに含めて次の抜粋頭に残さない。 */
+const CLOSERS = new Set(["）", "」", "』", "】", "〉", "》", "〕"]);
 
 /** 区切り位置がこの件の先頭からこの距離未満なら、文境界として使わず硬切りする。 */
 const MIN_SENTENCE_HEAD = 200;
@@ -50,8 +53,10 @@ export function buildSentenceExcerpts(
       cut = Math.max(cut, part.lastIndexOf(sep));
     }
     if (cut >= MIN_SENTENCE_HEAD) {
-      excerpts.push(part.slice(0, cut + 1));
-      cursor += cut + 1;
+      let end = cut + 1;
+      while (end < part.length && CLOSERS.has(part[end])) end++;
+      excerpts.push(part.slice(0, end));
+      cursor += end;
     } else {
       // 区切りが無い／近すぎる: 正確なまま硬切りする（末尾なら残り切り）。
       excerpts.push(part);

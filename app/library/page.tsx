@@ -11,7 +11,7 @@ import {
 } from "../../lib/repo/articles";
 import { exportJSON, importJSON, ensureSeeded, db, type EssayKnowledgeEntry } from "../../lib/db";
 import { listCategories } from "../../lib/repo/settings";
-import type { Article } from "../../lib/validate";
+import { isSafeHttpUrl, type Article } from "../../lib/validate";
 import { toggleSelectedId, nextPendingDeleteId, isConfirmingDelete } from "../../lib/library-ui";
 
 function formatDate(iso: string): string {
@@ -320,7 +320,7 @@ export default function LibraryPage() {
         <div className="rounded-lg border border-slate-300 p-4 dark:border-slate-700">
           <h2 className="text-lg font-bold">{detail.title}</h2>
           <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            {detail.url ? (
+            {detail.url && isSafeHttpUrl(detail.url) ? (
               <a href={detail.url} target="_blank" rel="noopener noreferrer" className="underline">
                 {detail.site || detail.url}
               </a>

@@ -29,4 +29,15 @@ describe("excerpt sentence boundary", () => {
     const norm = text.replace(/\s+/g, " ").trim();
     expect(norm.startsWith(ex.join(""))).toBe(true);
   });
+  it("正規化前の改行は空白扱いで、。の位置で区切る", () => {
+    const text = "あ".repeat(250) + "。\n" + "い".repeat(400);
+    const ex = buildSentenceExcerpts(text, 500, 3);
+    expect(ex[0]).toBe("あ".repeat(250) + "。");
+  });
+  it("区切り直後の閉じ括弧は同じ抜粋に含める", () => {
+    const text = "あ".repeat(480) + "「引用。」" + "い".repeat(300);
+    const ex = buildSentenceExcerpts(text, 500, 3);
+    expect(ex[0]?.endsWith("。」")).toBe(true);
+    expect(ex[1]?.startsWith("い")).toBe(true);
+  });
 });

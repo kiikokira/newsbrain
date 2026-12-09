@@ -36,6 +36,11 @@ export const ArticleSchema = z.object({
 });
 export type Article = z.infer<typeof ArticleSchema>;
 
+/** 保存URLをリンクにしてよいか（http/httpsのみ。javascript:等の実行可能スキームを弾く）。 */
+export function isSafeHttpUrl(url: string): boolean {
+  return /^https?:\/\//i.test(url.trim());
+}
+
 export const EXPORT_VERSION = 1;
 
 /** export/importの外形。記事＋カテゴリのみ（全文は対象外）。 */
