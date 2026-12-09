@@ -48,7 +48,7 @@ export async function logout(): Promise<void> {
 }
 
 export async function pushAll(): Promise<number> {
-  const [articles, categories, terms, nodes, edges, quizzes, attempts, learnEvents] = await Promise.all([
+  const [articles, categories, terms, nodes, edges, quizzes, attempts, learnEvents, essayKnowledge] = await Promise.all([
     db.articles.toArray(),
     db.categories.toArray(),
     db.terms.toArray(),
@@ -57,11 +57,12 @@ export async function pushAll(): Promise<number> {
     db.quizzes.toArray(),
     db.attempts.toArray(),
     db.learnEvents.toArray(),
+    db.essayKnowledge.toArray(),
   ]);
   const res = await fetch("/api/sync", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ articles, categories, terms, nodes, edges, quizzes, attempts, learnEvents }),
+    body: JSON.stringify({ articles, categories, terms, nodes, edges, quizzes, attempts, learnEvents, essayKnowledge }),
   });
   if (res.status === 401) throw new Error("ログインしてください");
   if (!res.ok) throw new Error("同期できませんでした");
@@ -81,9 +82,10 @@ export async function pullAll(): Promise<number> {
     quizzes?: unknown[];
     attempts?: unknown[];
     learnEvents?: unknown[];
+    essayKnowledge?: unknown[];
   };
   const articles = Array.isArray(d.articles) ? d.articles : [];
-  await db.transaction("rw", [db.articles, db.categories, db.terms, db.nodes, db.edges, db.quizzes, db.attempts, db.learnEvents], async () => {
+  await db.transaction("rw", [db.articles, db.categories, db.terms, db.nodes, db.edges, db.quizzes, db.attempts, db.learnEvents, db.essayKnowledge], async () => {
     if (Array.isArray(d.categories)) await db.categories.bulkPut(d.categories as never[]);
     if (articles.length > 0) await db.articles.bulkPut(articles as never[]);
     if (Array.isArray(d.terms)) await db.terms.bulkPut(d.terms as never[]);
@@ -92,6 +94,7 @@ export async function pullAll(): Promise<number> {
     if (Array.isArray(d.quizzes)) await db.quizzes.bulkPut(d.quizzes as never[]);
     if (Array.isArray(d.attempts)) await db.attempts.bulkPut(d.attempts as never[]);
     if (Array.isArray(d.learnEvents)) await db.learnEvents.bulkPut(d.learnEvents as never[]);
+    if (Array.isArray(d.essayKnowledge)) await db.essayKnowledge.bulkPut(d.essayKnowledge as never[]);
   });
   return articles.length;
 }

@@ -6,6 +6,7 @@
 import { NextResponse } from "next/server";
 import { requireUserId } from "../../../lib/auth/server";
 import { getBinding } from "../../../lib/cloudflare/env";
+import type { AttemptEntry, EssayKnowledgeEntry, QuizEntry } from "../../../lib/db";
 
 interface D1Stmt {
   bind: (...args: unknown[]) => { run: () => Promise<unknown>; first: <T = Record<string, unknown>>() => Promise<T | null>; all: <T = Record<string, unknown>>() => Promise<{ results: T[] }> };
@@ -32,14 +33,15 @@ export async function GET(request: Request) {
   if (!userId) return NextResponse.json({ message: "ログインしてください" }, { status: 401 });
   try {
     const q = (sql: string) => d1.prepare(sql).bind(userId).all<Record<string, unknown>>();
-    const [articles, terms, nodes, edges, quizzes, attempts, events, cats] = await Promise.all([
+    const [articles, terms, nodes, edges, quizzes, attempts, events, knowledge, cats] = await Promise.all([
       d1.prepare("SELECT id,title,site,url,published_at,analyzed_at,saved_at,updated_at,category,excerpt_json,summary,points_json,background,fav,memo FROM articles WHERE user_id = ? OR user_id IS NULL ORDER BY saved_at DESC LIMIT 2000").bind(userId).all<Record<string, unknown>>(),
       q("SELECT id,article_id,term,level,explanation FROM terms WHERE user_id = ? OR user_id IS NULL LIMIT 5000"),
       q("SELECT id,kind,label,category FROM nodes WHERE user_id = ? OR user_id IS NULL LIMIT 5000"),
       q("SELECT id,from_id,to_id,type,reason,score FROM edges WHERE user_id = ? OR user_id IS NULL LIMIT 5000"),
-      q("SELECT id,article_id,type,question,choices_json,answer FROM quizzes WHERE user_id = ? OR user_id IS NULL LIMIT 5000"),
-      q("SELECT id,quiz_id,article_id,correct,score,reason,at FROM attempts WHERE user_id = ? OR user_id IS NULL LIMIT 5000"),
+      q("SELECT id,article_id,type,question,choices_json,answer,kind,axes_json,rubric_json FROM quizzes WHERE user_id = ? OR user_id IS NULL LIMIT 5000"),
+      q("SELECT id,quiz_id,article_id,correct,score,reason,at,hold,total,max,confidence FROM attempts WHERE user_id = ? OR user_id IS NULL LIMIT 5000"),
       q("SELECT id,article_id,kind,due_at,level FROM learn_events WHERE user_id = ? OR user_id IS NULL LIMIT 5000"),
+      q("SELECT id,article_id,themes_json,problems_json,causes_json,fields_json,examples_json,solutions_json,transferable_json,fact_vs_inference,updated_at FROM essay_knowledge WHERE user_id = ? OR user_id IS NULL LIMIT 5000"),
       d1.prepare("SELECT name FROM categories LIMIT 100").bind().all<{ name: string }>(),
     ]);
     const mapArticle = (r: Record<string, unknown>) => ({
@@ -65,13 +67,67 @@ export async function GET(request: Request) {
       terms: (terms.results ?? []).map((r) => ({ id: String(r.id), articleId: String(r.article_id), term: String(r.term), level: String(r.level), explanation: String(r.explanation) })),
       nodes: (nodes.results ?? []).map((r) => ({ id: String(r.id), kind: String(r.kind), label: String(r.label), ...(r.category ? { category: String(r.category) } : {}) })),
       edges: (edges.results ?? []).map((r) => ({ id: String(r.id), fromId: String(r.from_id), toId: String(r.to_id), type: String(r.type), reason: String(r.reason), score: Number(r.score ?? 0) })),
-      quizzes: (quizzes.results ?? []).map((r) => ({ id: String(r.id), articleId: String(r.article_id), type: String(r.type), question: String(r.question), ...(r.choices_json ? { choices: safeJsonArray(r.choices_json) } : {}), answer: String(r.answer) })),
-      attempts: (attempts.results ?? []).map((r) => ({ id: String(r.id), quizId: String(r.quiz_id), articleId: String(r.article_id), correct: Number(r.correct) === 1, ...(r.score !== null && r.score !== undefined ? { score: Number(r.score) } : {}), ...(r.reason ? { reason: String(r.reason) } : {}), at: String(r.at) })),
+      quizzes: (quizzes.results ?? []).map(mapQuizRow),
+      attempts: (attempts.results ?? []).map(mapAttemptRow),
       learnEvents: (events.results ?? []).map((r) => ({ id: String(r.id), articleId: String(r.article_id), kind: String(r.kind), dueAt: String(r.due_at), level: Number(r.level ?? 1) })),
+      essayKnowledge: (knowledge.results ?? []).map(mapKnowledgeRow),
     });
   } catch {
     return NextResponse.json({ message: "確認できない" }, { status: 502 });
   }
+}
+
+/** D1 quizzes行→クライアントQuizEntry（旧行は新キーを付けず旧形のまま）。 */
+export function mapQuizRow(r: Record<string, unknown>): QuizEntry {
+  return {
+    id: String(r.id ?? ""),
+    articleId: String(r.article_id ?? ""),
+    type: String(r.type ?? ""),
+    question: String(r.question ?? ""),
+    ...(r.choices_json ? { choices: safeJsonArray(r.choices_json) } : {}),
+    answer: String(r.answer ?? ""),
+    ...(typeof r.kind === "string" && r.kind !== "" ? { kind: r.kind } : {}),
+    ...(r.axes_json ? { axes: safeJsonArray(r.axes_json) } : {}),
+    ...(r.rubric_json ? { rubricHints: safeJsonRecord(r.rubric_json) } : {}),
+  };
+}
+
+/** D1 attempts行→クライアントAttemptEntry（旧行は新キーを付けず旧形のまま）。 */
+export function mapAttemptRow(r: Record<string, unknown>): AttemptEntry {
+  return {
+    id: String(r.id ?? ""),
+    quizId: String(r.quiz_id ?? ""),
+    articleId: String(r.article_id ?? ""),
+    correct: Number(r.correct) === 1,
+    ...(r.score !== null && r.score !== undefined ? { score: Number(r.score) } : {}),
+    ...(r.reason ? { reason: String(r.reason) } : {}),
+    at: String(r.at ?? ""),
+    ...(r.hold !== null && r.hold !== undefined ? { hold: Number(r.hold) === 1 } : {}),
+    ...(r.total !== null && r.total !== undefined ? { total: Number(r.total) } : {}),
+    ...(r.max !== null && r.max !== undefined ? { max: Number(r.max) } : {}),
+    ...(typeof r.confidence === "string" && r.confidence !== "" ? { confidence: r.confidence } : {}),
+  };
+}
+
+/** D1 essay_knowledge行→クライアントEssayKnowledgeEntry。 */
+export function mapKnowledgeRow(r: Record<string, unknown>): EssayKnowledgeEntry {
+  return {
+    id: String(r.id ?? ""),
+    articleId: String(r.article_id ?? ""),
+    themes: safeJsonArray(r.themes_json),
+    problems: safeJsonArray(r.problems_json),
+    causes: safeJsonArray(r.causes_json),
+    fields: safeJsonArray(r.fields_json),
+    examples: safeJsonObjects(r.examples_json)
+      .map((o) => ({ text: String(o.text ?? ""), provenance: String(o.provenance ?? "") }))
+      .filter((e) => e.text !== ""),
+    solutions: safeJsonObjects(r.solutions_json)
+      .map((o) => ({ text: String(o.text ?? ""), merits: String(o.merits ?? ""), demerits: String(o.demerits ?? "") }))
+      .filter((s) => s.text !== ""),
+    transferable: safeJsonArray(r.transferable_json),
+    factVsInference: typeof r.fact_vs_inference === "string" ? r.fact_vs_inference : "",
+    updatedAt: typeof r.updated_at === "string" ? r.updated_at : "",
+  };
 }
 
 function safeJsonArray(v: unknown): string[] {
@@ -83,6 +139,94 @@ function safeJsonArray(v: unknown): string[] {
   } catch {
     return [];
   }
+}
+
+/** JSONオブジェクト（文字列値のみ・最大10件）をRecord化する。rubricHints用。 */
+function safeJsonRecord(v: unknown): Record<string, string> {
+  let p: unknown = v;
+  if (typeof v === "string") {
+    if (v === "") return {};
+    try {
+      p = JSON.parse(v);
+    } catch {
+      return {};
+    }
+  }
+  if (!p || typeof p !== "object" || Array.isArray(p)) return {};
+  const out: Record<string, string> = {};
+  for (const [k, val] of Object.entries(p as Record<string, unknown>).slice(0, 10)) {
+    if (typeof val === "string" && val !== "") out[k.slice(0, 50)] = val.slice(0, 500);
+  }
+  return out;
+}
+
+/** JSONオブジェクト配列（最大20件）をそのまま返す。知識examples/solutions用。 */
+function safeJsonObjects(v: unknown): Record<string, unknown>[] {
+  let p: unknown = v;
+  if (typeof v === "string") {
+    if (v === "") return [];
+    try {
+      p = JSON.parse(v);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(p)) return [];
+  return p
+    .filter((x): x is Record<string, unknown> => !!x && typeof x === "object" && !Array.isArray(x))
+    .slice(0, 20);
+}
+
+/** quizzes pushのbind値（SQLの列順と対応）。末尾はuser_id。 */
+export function quizPushParams(qz: Record<string, unknown>, userId: string): unknown[] {
+  return [
+    str(qz.id, 200),
+    str(qz.articleId, 200),
+    str(qz.type, 50),
+    str(qz.question, 2000),
+    qz.choices ? JSON.stringify(safeJsonArray(qz.choices)).slice(0, 4000) : null,
+    str(qz.answer, 2000),
+    str(qz.kind, 50),
+    qz.axes ? JSON.stringify(safeJsonArray(qz.axes)).slice(0, 2000) : null,
+    qz.rubricHints && typeof qz.rubricHints === "object" ? JSON.stringify(safeJsonRecord(qz.rubricHints)).slice(0, 4000) : null,
+    userId,
+  ];
+}
+
+/** attempts pushのbind値（SQLの列順と対応）。末尾はuser_id。 */
+export function attemptPushParams(at: Record<string, unknown>, userId: string): unknown[] {
+  return [
+    str(at.id, 200),
+    str(at.quizId, 200),
+    str(at.articleId, 200),
+    at.correct ? 1 : 0,
+    typeof at.score === "number" ? at.score : null,
+    str(at.reason, 2000),
+    str(at.at, 100),
+    at.hold ? 1 : 0,
+    typeof at.total === "number" ? at.total : null,
+    typeof at.max === "number" ? at.max : null,
+    str(at.confidence, 20),
+    userId,
+  ];
+}
+
+/** essay_knowledge pushのbind値（SQLの列順と対応）。末尾はuser_id。 */
+export function knowledgePushParams(k: Record<string, unknown>, userId: string): unknown[] {
+  return [
+    str(k.id, 200),
+    str(k.articleId, 200),
+    JSON.stringify(safeJsonArray(k.themes)).slice(0, 4000),
+    JSON.stringify(safeJsonArray(k.problems)).slice(0, 4000),
+    JSON.stringify(safeJsonArray(k.causes)).slice(0, 4000),
+    JSON.stringify(safeJsonArray(k.fields)).slice(0, 4000),
+    JSON.stringify(safeJsonObjects(k.examples)).slice(0, 8000),
+    JSON.stringify(safeJsonObjects(k.solutions)).slice(0, 8000),
+    JSON.stringify(safeJsonArray(k.transferable)).slice(0, 4000),
+    str(k.factVsInference, 4000),
+    str(k.updatedAt, 100) ?? new Date().toISOString(),
+    userId,
+  ];
 }
 
 export async function POST(request: Request) {
@@ -104,6 +248,7 @@ export async function POST(request: Request) {
   const quizzes = Array.isArray(body.quizzes) ? body.quizzes.slice(0, MAX_ROWS) : [];
   const attempts = Array.isArray(body.attempts) ? body.attempts.slice(0, MAX_ROWS) : [];
   const learnEvents = Array.isArray(body.learnEvents) ? body.learnEvents.slice(0, MAX_ROWS) : [];
+  const essayKnowledge = Array.isArray(body.essayKnowledge) ? body.essayKnowledge.slice(0, MAX_ROWS) : [];
   try {
     for (const c of categories) {
       const name = str((c as Record<string, unknown>)?.name, 100);
@@ -148,17 +293,22 @@ export async function POST(request: Request) {
     for (const qz of quizzes as Record<string, unknown>[]) {
       const id = str(qz.id, 200);
       if (!id) continue;
-      await d1.prepare("INSERT OR REPLACE INTO quizzes (id,article_id,type,question,choices_json,answer,user_id) VALUES (?,?,?,?,?,?,?)").bind(id, str(qz.articleId, 200), str(qz.type, 50), str(qz.question, 2000), qz.choices ? JSON.stringify(safeJsonArray(qz.choices)).slice(0, 4000) : null, str(qz.answer, 2000), userId).run();
+      await d1.prepare("INSERT OR REPLACE INTO quizzes (id,article_id,type,question,choices_json,answer,kind,axes_json,rubric_json,user_id) VALUES (?,?,?,?,?,?,?,?,?,?)").bind(...quizPushParams(qz, userId)).run();
     }
     for (const at of attempts as Record<string, unknown>[]) {
       const id = str(at.id, 200);
       if (!id) continue;
-      await d1.prepare("INSERT OR REPLACE INTO attempts (id,quiz_id,article_id,correct,score,reason,at,user_id) VALUES (?,?,?,?,?,?,?,?)").bind(id, str(at.quizId, 200), str(at.articleId, 200), at.correct ? 1 : 0, typeof at.score === "number" ? at.score : null, str(at.reason, 2000), str(at.at, 100), userId).run();
+      await d1.prepare("INSERT OR REPLACE INTO attempts (id,quiz_id,article_id,correct,score,reason,at,hold,total,max,confidence,user_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)").bind(...attemptPushParams(at, userId)).run();
     }
     for (const le of learnEvents as Record<string, unknown>[]) {
       const id = str(le.id, 200);
       if (!id) continue;
       await d1.prepare("INSERT OR REPLACE INTO learn_events (id,article_id,kind,due_at,level,user_id) VALUES (?,?,?,?,?,?)").bind(id, str(le.articleId, 200), str(le.kind, 50), str(le.dueAt, 100), Number(le.level ?? 1), userId).run();
+    }
+    for (const k of essayKnowledge as Record<string, unknown>[]) {
+      const id = str(k.id, 200);
+      if (!id) continue;
+      await d1.prepare("INSERT OR REPLACE INTO essay_knowledge (id,article_id,themes_json,problems_json,causes_json,fields_json,examples_json,solutions_json,transferable_json,fact_vs_inference,updated_at,user_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)").bind(...knowledgePushParams(k, userId)).run();
     }
     // ai_usageはクライアントから送らせない（サーバー記録のみ）。
     return NextResponse.json({ ok: true, articles: articles.length });
