@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { GradeEssayDraftSchema, GradeEssaySchema } from "../lib/schemas";
-import { isPassingEssay, maxOf, shouldHold, totalOf } from "../lib/essay";
+import {
+  compressExcerpt,
+  isPassingEssay,
+  maxOf,
+  resolveEssayGrade,
+  shouldHold,
+  shouldHoldByAxis,
+  totalOf,
+} from "../lib/essay";
 import {
   buildGradeEssayDraftMessages,
   buildGradeEssaySynthMessages,
@@ -91,6 +99,94 @@ describe("grade essay contract", () => {
       }).success,
     ).toBe(false);
   });
+});
+describe("grade essay server mapping (Task 5)", () => {
+  it("軸差≧2でholdし点数確定しない", () => {
+    expect(shouldHold([4, 4], [4, 1])).toBe(true);
+    const resolved = resolveEssayGrade(
+      {
+        axisScores: [
+          { axis: "essence", score: 4 },
+          { axis: "logic", score: 4 },
+        ],
+      },
+      {
+        axisScores: [
+          { axis: "essence", score: 4 },
+          { axis: "logic", score: 1 },
+        ],
+        confidence: "high",
+        hold: false,
+      },
+      ["essence", "logic"],
+    );
+    expect(resolved.hold).toBe(true);
+    expect(typeof resolved.holdReason).toBe("string");
+  });
+  it("excerpt 800字超は圧縮される", () => {
+    expect(compressExcerpt("x".repeat(2000)).length).toBeLessThanOrEqual(800);
+  });
+  it("軸名突合で比較する（順序入替でも軸差を見逃さない）", () => {
+    const draft = [
+      { axis: "essence", score: 4 },
+      { axis: "logic", score: 0 },
+    ];
+    const synth = [
+      { axis: "logic", score: 4 },
+      { axis: "essence", score: 0 },
+    ];
+    // index比較なら差0に見えるが、軸名突合ならessence 4vs0で差4
+    expect(shouldHold([4, 0], [4, 0])).toBe(false);
+    expect(shouldHoldByAxis(draft, synth)).toBe(true);
+  });
+  it("軸集合の不一致はholdする", () => {
+    expect(
+      shouldHoldByAxis(
+        [{ axis: "essence", score: 3 }],
+        [
+          { axis: "essence", score: 3 },
+          { axis: "logic", score: 3 },
+        ],
+      ),
+    ).toBe(true);
+  });
+  it("confidence=lowなら軸差なしでもholdする", () => {
+    const resolved = resolveEssayGrade(
+      { axisScores: [{ axis: "essence", score: 3 }] },
+      {
+        axisScores: [{ axis: "essence", score: 3 }],
+        confidence: "low",
+        hold: false,
+      },
+      ["essence"],
+    );
+    expect(resolved.hold).toBe(true);
+  });
+  it("一致すればhold=falseでpassを返す", () => {
+    const resolved = resolveEssayGrade(
+      {
+        axisScores: [
+          { axis: "essence", score: 3 },
+          { axis: "logic", score: 3 },
+        ],
+      },
+      {
+        axisScores: [
+          { axis: "essence", score: 3 },
+          { axis: "logic", score: 2 },
+        ],
+        confidence: "high",
+        hold: false,
+      },
+      ["essence", "logic"],
+    );
+    expect(resolved.hold).toBe(false);
+    expect(resolved.total).toBe(5);
+    expect(resolved.max).toBe(8);
+    expect(resolved.pass).toBe(isPassingEssay(5, 8));
+  });
+});
+describe("grade essay builders", () => {
   it("buildersは版と7禁止を含む", () => {
     expect(GRADE_ESSAY_PROMPT_VERSION).toBe("grade-v2-essay");
     const draft = buildGradeEssayDraftMessages({

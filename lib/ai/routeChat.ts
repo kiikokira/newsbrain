@@ -49,6 +49,13 @@ export interface RouteChatOpts {
   kind: "analyze" | "quiz" | "grade" | "relations" | "ask" | "coach" | "terms" | "impacts" | "outlook";
 }
 
+/**
+ * 採点2-call（draft→synth）のcall毎timeout。
+ * `withSlot` は2 callsを一括で包み、timeout・修復再試行（各1回）はcall毎に適用する。
+ * usage記録は `chatAndRecord` がcall毎に `kind:"grade"` で行う（2 callsで2件）。
+ */
+export const GRADE_CALL_TIMEOUT_MS = 120_000;
+
 /** chatAIを呼んでテキストを返し、Workers AI時のみ使用量を記録する。 */
 export async function chatAndRecord(
   messages: ChatOllamaMessage[],
