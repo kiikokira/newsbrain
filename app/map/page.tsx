@@ -7,6 +7,7 @@
  * 空（記事0件・辺0件）でも案内文を表示する。
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
+import ConfirmDialog from "../../components/ConfirmDialog";
 import KnowMap from "../../components/KnowMap";
 import { db, type EdgeEntry } from "../../lib/db";
 import { listArticles } from "../../lib/repo/articles";
@@ -44,6 +45,7 @@ export default function MapPage() {
   const [proposingId, setProposingId] = useState<string | null>(null);
   const [showCandidates, setShowCandidates] = useState(true);
   const [hideEdgeIds, setHideEdgeIds] = useState<string[]>([]);
+  const [confirmEdgeId, setConfirmEdgeId] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -336,7 +338,7 @@ export default function MapPage() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => void handleDeleteEdge(e.id)}
+                    onClick={() => setConfirmEdgeId(e.id)}
                     className="rounded-lg border border-slate-300 px-2 py-1 text-xs dark:border-slate-700"
                   >
                     削除
@@ -347,6 +349,15 @@ export default function MapPage() {
           </ul>
         </div>
       )}
+      <ConfirmDialog
+        open={confirmEdgeId !== null}
+        message="この関連を削除しますか？"
+        onConfirm={() => {
+          if (confirmEdgeId !== null) void handleDeleteEdge(confirmEdgeId);
+          setConfirmEdgeId(null);
+        }}
+        onCancel={() => setConfirmEdgeId(null)}
+      />
     </section>
   );
 }
