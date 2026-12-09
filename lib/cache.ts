@@ -4,6 +4,8 @@
  * キー: 記事ハッシュ＋モデル＋promptVersion、TTL 24h。
  */
 
+import { buildSentenceExcerpts } from "./excerpt";
+
 /** 抜粋の既定値（全文は永続化しない。500字×最大3件）。 */
 export const EXCERPT_CHARS = 500;
 export const EXCERPT_COUNT = 3;
@@ -129,21 +131,14 @@ export function dedupeKey(text: string, model?: string): string {
 /**
  * 全文を持たずに抜粋（500字×最大3件）だけ作る。
  * 保存時はこの抜粋＋要約のみを永続化する。
+ * 切断は文境界ヘルパー（lib/excerpt.ts）に委譲する。
  */
 export function buildExcerpts(
   text: string,
   chars: number = EXCERPT_CHARS,
   count: number = EXCERPT_COUNT,
 ): string[] {
-  const normalized = (text ?? "").replace(/\s+/g, " ").trim();
-  if (normalized === "") return [];
-  const excerpts: string[] = [];
-  for (let i = 0; i < count; i++) {
-    const part = normalized.slice(i * chars, (i + 1) * chars);
-    if (part === "") break;
-    excerpts.push(part);
-  }
-  return excerpts;
+  return buildSentenceExcerpts(text, chars, count);
 }
 
 export function cacheGet<T>(key: string): T | null {

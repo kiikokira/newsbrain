@@ -5,6 +5,7 @@
  */
 
 import * as cheerio from "cheerio";
+import { buildSentenceExcerpts } from "./excerpt";
 import { resolveAndValidate, SsrfError } from "./ssrf";
 import type { DnsLookupFn } from "./ssrf";
 
@@ -179,12 +180,11 @@ export function extractArticle(html: string, baseUrl: string): FetchedArticle {
     throw new ArticleError("PARSE_FAILED", 422, "本文を抽出できませんでした。本文貼付で取り込んでください");
   }
 
-  const excerpt: string[] = [];
-  for (let i = 0; i < EXCERPT_COUNT; i++) {
-    const part = normalized.slice(i * EXCERPT_CHARS, (i + 1) * EXCERPT_CHARS);
-    if (part === "") break;
-    excerpt.push(part);
-  }
+  const excerpt: string[] = buildSentenceExcerpts(
+    normalized,
+    EXCERPT_CHARS,
+    EXCERPT_COUNT,
+  );
 
   return { title, site, publishedAt, excerpt, chars: normalized.length };
 }
