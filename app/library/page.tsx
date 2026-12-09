@@ -12,6 +12,7 @@ import {
 import { exportJSON, importJSON, ensureSeeded, db, type EssayKnowledgeEntry } from "../../lib/db";
 import { listCategories } from "../../lib/repo/settings";
 import type { Article } from "../../lib/validate";
+import { toggleSelectedId } from "../../lib/library-ui";
 
 function formatDate(iso: string): string {
   try {
@@ -249,7 +250,15 @@ export default function LibraryPage() {
               <div className="flex items-start justify-between gap-2">
                 <button
                   type="button"
-                  onClick={() => void openDetail(a.id)}
+                  onClick={() => {
+                    if (toggleSelectedId(selectedId, a.id) === null) {
+                      setDetail(null);
+                      setSelectedId(null);
+                      setKnowledge(null);
+                      return;
+                    }
+                    void openDetail(a.id);
+                  }}
                   className="min-w-0 flex-1 text-left"
                 >
                   <p className="truncate font-medium">{a.title}</p>
