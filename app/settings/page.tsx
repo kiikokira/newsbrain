@@ -53,7 +53,13 @@ export default function SettingsPage() {
     limit: number;
     remaining: number;
     level: string;
+    byModel?: Record<string, number>;
+    entries?: number;
+    day?: string;
   } | null>(null);
+  const [aiUpdatedAt, setAiUpdatedAt] = useState<string | null>(null);
+  const [aiUsageError, setAiUsageError] = useState<string | null>(null);
+  const [aiRefreshing, setAiRefreshing] = useState(false);
   const [verifying, setVerifying] = useState(false);
   const [verifyResults, setVerifyResults] = useState<
     { model: string; ok: boolean; text?: string; error?: string }[]
@@ -79,12 +85,34 @@ export default function SettingsPage() {
         if (!cancelled && Array.isArray(d.models)) setAiChoices(d.models);
       })
       .catch(() => undefined);
-    void fetch("/api/ai/usage", { cache: "no-store" })
-      .then((r) => r.json())
-      .then((d) => {
-        if (!cancelled) setAiUsage(d);
-      })
-      .catch(() => undefined);
+    const loadUsage = () => {
+      void fetch("/api/ai/usage", { cache: "no-store" })
+        .then((r) => {
+          if (!r.ok) throw new Error(`usage fetch failed: ${r.status}`);
+          return r.json();
+        })
+        .then((d) => {
+          if (!cancelled) {
+            setAiUsage(d);
+            setAiUpdatedAt(new Date().toLocaleTimeString("ja-JP"));
+            setAiUsageError(null);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setAiUsageError("使用量を取得できませんでした。");
+        });
+    };
+    loadUsage();
+    // リアルタイム更新: 15秒ポーリング＋タブ復帰・フォーカス時に再取得
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") loadUsage();
+    }, 15_000);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") loadUsage();
+    };
+    const onFocus = () => loadUsage();
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", onFocus);
     void fetchMe()
       .then((m) => {
         if (!cancelled) {
@@ -96,8 +124,58 @@ export default function SettingsPage() {
       .catch(() => undefined);
     return () => {
       cancelled = true;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", onFocus);
     };
   }, []);
+
+  async function fetchAiUsage() {
+    const res = await fetch("/api/ai/usage", { cache: "no-store" });
+    if (!res.ok) throw new Error(`usage fetch failed: ${res.status}`);
+    const d = (await res.json()) as {
+      totalNeurons: number;
+      limit: number;
+      remaining: number;
+      level: string;
+      byModel?: Record<string, number>;
+      entries?: number;
+      day?: string;
+    };
+    setAiUsage(d);
+    setAiUpdatedAt(new Date().toLocaleTimeString("ja-JP"));
+    setAiUsageError(null);
+    return d;
+  }
+
+  async function refreshAiUsageManual() {
+    setAiRefreshing(true);
+    try {
+      await fetchAiUsage();
+    } catch {
+      setAiUsageError("使用量を取得できませんでした。");
+    } finally {
+      setAiRefreshing(false);
+    }
+  }
+
+  function resetCountdown(): string {
+    const now = new Date();
+    const nextUtcMidnight = new Date(
+      Date.UTC(
+        now.getUTCFullYear(),
+        now.getUTCMonth(),
+        now.getUTCDate() + 1,
+        0,
+        0,
+        0,
+      ),
+    );
+    const diffMs = Math.max(0, nextUtcMidnight.getTime() - now.getTime());
+    const h = Math.floor(diffMs / 3_600_000);
+    const m = Math.floor((diffMs % 3_600_000) / 60_000);
+    return `${h}時間${m}分`;
+  }
 
   async function handleAiSave() {
     setAiSaving(true);
@@ -125,10 +203,11 @@ export default function SettingsPage() {
         results?: { model: string; ok: boolean; text?: string; error?: string }[];
       } | null;
       if (data && Array.isArray(data.results)) setVerifyResults(data.results);
-      const u = await fetch("/api/ai/usage", { cache: "no-store" })
-        .then((r) => r.json())
-        .catch(() => null);
-      if (u) setAiUsage(u);
+      try {
+        await fetchAiUsage();
+      } catch {
+        setAiUsageError("使用量を取得できませんでした。");
+      }
     } catch {
       setVerifyResults([]);
     } finally {
@@ -531,12 +610,91 @@ export default function SettingsPage() {
             {aiNotice}
           </p>
         )}
-        {aiUsage && (
-          <p className="text-sm text-slate-600 dark:text-slate-300">
-            本日の使用量: {aiUsage.totalNeurons} / {aiUsage.limit} Neurons（残
-            {aiUsage.remaining}・{aiUsage.level}）。09:00(JST)に回復。
+        {aiUsageError && !aiUsage && (
+          <p role="alert" className="text-sm text-red-600 dark:text-red-400">
+            {aiUsageError}
           </p>
         )}
+        {aiUsage &&
+          (() => {
+            const used = aiUsage.totalNeurons ?? 0;
+            const limit = aiUsage.limit > 0 ? aiUsage.limit : 1;
+            const pct = Math.min(100, Math.round((used / limit) * 100));
+            const levelMeta: Record<string, { label: string; bar: string; badge: string }> = {
+              ok: {
+                label: "残量十分",
+                bar: "bg-emerald-500",
+                badge:
+                  "border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950 dark:text-emerald-100",
+              },
+              warn: {
+                label: "残りわずか",
+                bar: "bg-amber-500",
+                badge:
+                  "border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-100",
+              },
+              "strong-warn": {
+                label: "残りごくわずか",
+                bar: "bg-orange-500",
+                badge:
+                  "border-orange-200 bg-orange-50 text-orange-800 dark:border-orange-800 dark:bg-orange-950 dark:text-orange-100",
+              },
+              exhausted: {
+                label: "使い切り",
+                bar: "bg-red-500",
+                badge:
+                  "border-red-200 bg-red-50 text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-100",
+              },
+            };
+            const meta = levelMeta[aiUsage.level] ?? levelMeta.ok;
+            const byModelEntries = aiUsage.byModel
+              ? Object.entries(aiUsage.byModel).sort((a, b) => b[1] - a[1])
+              : [];
+            return (
+              <div className="flex flex-col gap-2 rounded-lg border border-slate-200 p-3 dark:border-slate-800">
+                <div className="flex flex-wrap items-center gap-2 text-sm">
+                  <span className="font-medium">
+                    本日の使用量: {used} / {aiUsage.limit} Neurons（残{aiUsage.remaining}・
+                    {pct}%使用）
+                  </span>
+                  <span
+                    className={`rounded-full border px-2 py-0.5 text-xs font-medium ${meta.badge}`}
+                  >
+                    {meta.label}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void refreshAiUsageManual()}
+                    disabled={aiRefreshing}
+                    className="rounded-lg border border-slate-300 px-2 py-1 text-xs disabled:opacity-50 dark:border-slate-700"
+                  >
+                    {aiRefreshing ? "更新中…" : "今すぐ更新"}
+                  </button>
+                </div>
+                <div
+                  role="progressbar"
+                  aria-valuenow={pct}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-label="AI無料枠の使用率"
+                  className="h-2 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800"
+                >
+                  <div className={`h-full rounded-full ${meta.bar}`} style={{ width: `${pct}%` }} />
+                </div>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  あと{resetCountdown()}で回復（毎日09:00 JST）。15秒ごとに自動更新・タブ復帰時にも更新。
+                  {typeof aiUsage.entries === "number" ? `今日の利用回数: ${aiUsage.entries}回。` : ""}
+                  {aiUpdatedAt ? `最終更新: ${aiUpdatedAt}` : ""}
+                  {aiUsageError ? `（${aiUsageError}）` : ""}
+                </p>
+                {byModelEntries.length > 0 && (
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    モデル別: {byModelEntries.map(([m, n]) => `${m}: ${n}`).join(" / ")}
+                  </p>
+                )}
+              </div>
+            );
+          })()}
         {verifyResults.length > 0 && (
           <ul className="flex flex-col gap-1 text-sm">
             {verifyResults.map((r) => (
