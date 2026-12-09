@@ -137,6 +137,66 @@ export const QuizSchema = z
   );
 export type Quiz = z.infer<typeof QuizSchema>;
 
+/** 小論文の問題種別3種（問題発見／多角分析／解決策提案）。 */
+export const ESSAY_KINDS = ["discovery", "analysis", "proposal"] as const;
+export type EssayKind = (typeof ESSAY_KINDS)[number];
+
+/** 小論文の採点観点6種（本質把握／論理／多角視点／発想／具体性・根拠／解決策の質）。 */
+export const ESSAY_AXES = [
+  "essence",
+  "logic",
+  "multi",
+  "originality",
+  "evidence",
+  "solution",
+] as const;
+export type EssayAxis = (typeof ESSAY_AXES)[number];
+
+const QuizEssayQuestionSchema = z
+  .object({
+    kind: z.enum(ESSAY_KINDS),
+    question: z.string().trim().min(1).max(300),
+    axes: z.array(z.enum(ESSAY_AXES)).min(3).max(4),
+    rubricHints: z.partialRecord(
+      z.enum(ESSAY_AXES),
+      z.string().trim().min(1).max(200),
+    ),
+  })
+  .superRefine((v, ctx) => {
+    if (new Set(v.axes).size !== v.axes.length) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "axesの重複は許可しません",
+      });
+    }
+    const hints = v.rubricHints as Partial<Record<EssayAxis, string>>;
+    for (const axis of v.axes) {
+      if (typeof hints[axis] !== "string") {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `axesの各観点に対応するrubricHintsが必要です: ${axis}`,
+        });
+      }
+    }
+  });
+
+/** 小論文3問（kind被り2件まで、axesは3〜4件・重複なし、hintsは観点別200字以内）。 */
+export const QuizEssaySchema = z
+  .object({
+    questions: z.array(QuizEssayQuestionSchema).length(3),
+  })
+  .refine(
+    (v) => {
+      const counts = new Map<string, number>();
+      for (const q of v.questions) {
+        counts.set(q.kind, (counts.get(q.kind) ?? 0) + 1);
+      }
+      return [...counts.values()].every((c) => c <= 2);
+    },
+    { message: "同一kindは2件までです" },
+  );
+export type QuizEssay = z.infer<typeof QuizEssaySchema>;
+
 /** 関連の型6種（同一テーマ/因果/共通技術/社会影響/対立/歴史）。根拠文必須。 */
 export const RELATION_TYPES = [
   "同一テーマ",

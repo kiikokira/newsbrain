@@ -101,7 +101,7 @@ export const OVERVIEW_RETRY_SUFFIX = STAGE_RETRY_SUFFIX;
 export const TERMS_PROMPT_VERSION = "terms-v1";
 export const IMPACTS_PROMPT_VERSION = "impacts-v1";
 export const OUTLOOK_PROMPT_VERSION = "outlook-v1";
-export const QUIZ_PROMPT_VERSION = "quiz-v2";
+export const QUIZ_PROMPT_VERSION = "quiz-v3-essay";
 
 export const TERMS_SYSTEM = [
   BASE_RULES,
@@ -124,15 +124,24 @@ export const OUTLOOK_SYSTEM = [
   "- predictions: 記事を根拠にした今後の展開の予測を1件以上。各件は「【推測】」で始める。事実と予測を混ぜない。確認できない事項は「確認できない」と書く。",
 ].join("\n");
 
-export const QUIZ_SYSTEM = [
+export const QUIZ_ESSAY_SYSTEM = [
   BASE_RULES,
-  '出力スキーマ: {"questions":[{"type":("choice"|"truefalse"|"short"),"question":string,"choices":string[],"answer":string,"explanation":string}]}',
-  "- questions: 合計5問。choice（選択式）・truefalse（○×）・short（短答）の各型を1問以上含める。",
-  "- choice型はchoicesを2件以上付け、answerはchoicesのいずれかと完全一致させる。",
-  "- truefalse型のanswerは「○」か「×」のいずれかにする。choicesは不要。",
-  "- short型のanswerは短い正答または「確認できない」にする。choicesは不要。",
-  "- explanation: 正誤の根拠を記事の範囲で説明する。記事にない事項を正答にしない。",
+  '出力スキーマ: {"questions":[{"kind":("discovery"|"analysis"|"proposal"),"question":string,"axes":string[],"rubricHints":object}]}',
+  "- questions: ちょうど3問。kindはdiscovery(問題発見)・analysis(多角分析)・proposal(解決策提案)から選び、同一kindは2件までにする。毎回同じ型に偏らせない。",
+  "- question: 各問は300字以内。記事抜粋だけを根拠に、その記事の独自性を反映した問いにする。",
+  "- axes: 6観点(essence=本質把握/logic=論理/multi=多角視点/originality=発想/evidence=具体性・根拠/solution=解決策の質)の部分集合を3〜4件。重複なし。kind別の既定割付(discovery=[essence,logic,evidence]、analysis=[essence,multi,evidence]、proposal=[essence,logic,evidence,solution])に従い、originalityは加点用のhintsに含めてよい。",
+  "- rubricHints: axesの各観点に対応する採点の着眼点を1行・200字以内で書く。",
+  "- 暗記禁止: 細部の事実確認(いつ・どこ・誰などの抜き出し)だけの問題にしない。暗記では答えられない思考力を問うこと。",
+  "- 正解唯一禁止: 正解が一つに定まる問い方にしない。複数の筋の通った答えがあり得る開かれた問いにする。",
+  "- 感想のみ禁止: 「どう思うか」だけの感想文で答えられる問いにしない。根拠・理由・具体策の提示を求める問いにする。",
+  "- 無理なAI結び付け禁止: 記事と関係のないAI・テクノロジーへのこじつけを求めない。記事のテーマに即した問いにする。",
 ].join("\n");
+
+/**
+ * @deprecated 旧5問生成は停止した。Task 4で route が buildQuizEssayMessages へ移行するまでの
+ * コンパイル互換用エイリアス。旧 choice/truefalse/short 生成文面は削除済み。
+ */
+export const QUIZ_SYSTEM = QUIZ_ESSAY_SYSTEM;
 
 /** 用語ステージ用のmessages配列を作る（当該用語のみ再生成）。 */
 export function buildTermsMessages(
@@ -170,15 +179,27 @@ export function buildImpactsMessages(chunk: string): { role: string; content: st
   ];
 }
 
-/** 問題ステージ用のmessages配列を作る。 */
-export function buildQuizMessages(chunk: string): { role: string; content: string }[] {
+/** 小論文問題生成用のmessages配列を作る。 */
+export function buildQuizEssayMessages(
+  source: string,
+): { role: string; content: string }[] {
   return [
-    { role: "system", content: QUIZ_SYSTEM },
+    { role: "system", content: QUIZ_ESSAY_SYSTEM },
     {
       role: "user",
-      content: `【記事抜粋】\n${chunk}\n\n上記だけを根拠にスキーマ通りのJSONを出力してください。各型1問以上を含めてください。`,
+      content: `【記事抜粋】\n${source}\n\n上記だけを根拠にスキーマ通りのJSONを出力してください。3問ともessay形式(kind付き)にしてください。`,
     },
   ];
+}
+
+/**
+ * @deprecated 旧5問生成は停止した。Task 4で route が buildQuizEssayMessages へ移行するまでの
+ * コンパイル互換用エイリアス。
+ */
+export function buildQuizMessages(
+  chunk: string,
+): { role: string; content: string }[] {
+  return buildQuizEssayMessages(chunk);
 }
 
 export const ASK_PROMPT_VERSION = "ask-v1";
