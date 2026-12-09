@@ -336,14 +336,6 @@ export default function LibraryPage() {
               {detailExcerptOmitted && (
                 <p className="text-xs text-slate-500 dark:text-slate-400">
                   抜粋ここまで（以下省略）。続きは元記事でお読みください。全{detail.excerptTotalChars}字
-                  {detail.url && (
-                    <>
-                      {" "}
-                      <a href={detail.url} target="_blank" rel="noopener noreferrer" className="underline">
-                        {detail.site || detail.url}
-                      </a>
-                    </>
-                  )}
                   {detail.publishedAt && ` 公開日 ${formatDate(detail.publishedAt)}`}
                 </p>
               )}
