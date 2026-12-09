@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { GradeEssayDraftSchema, GradeEssaySchema } from "../lib/schemas";
+import { STAGE_RETRY_SUFFIX } from "../lib/prompts";
+import { chatParseWithRetry } from "../app/api/analyze/grade/route";
 import {
   compressExcerpt,
   isPassingEssay,
@@ -220,5 +222,69 @@ describe("grade essay builders", () => {
         keyword,
       ).toBe(true);
     }
+  });
+});
+describe("grade essay parse retry (Task 5 fix)", () => {
+  const validDraft = JSON.stringify({
+    axisScores: [{ axis: "essence", score: 3, reason: "主張と根拠が対応" }],
+    hallucinationFlags: [],
+    articleUse: "あり",
+  });
+  it("parse失敗でもSTAGE_RETRY_SUFFIXで1回修復する", async () => {
+    const seen: { role: string; content: string }[][] = [];
+    const chat = async (messages: { role: string; content: string }[]) => {
+      seen.push(messages);
+      if (seen.length === 1) return "not json";
+      return validDraft;
+    };
+    const result = await chatParseWithRetry(
+      chat,
+      [{ role: "user", content: "Q" }],
+      GradeEssayDraftSchema,
+    );
+    expect(result.data.axisScores[0].score).toBe(3);
+    expect(result.text).toBe(validDraft);
+    expect(seen).toHaveLength(2);
+    expect(seen[1][seen[1].length - 1]).toEqual({
+      role: "user",
+      content: STAGE_RETRY_SUFFIX,
+    });
+  });
+  it("transport失敗も1回修復する", async () => {
+    let calls = 0;
+    const chat = async () => {
+      calls += 1;
+      if (calls === 1) throw new Error("down");
+      return validDraft;
+    };
+    const result = await chatParseWithRetry(
+      chat,
+      [{ role: "user", content: "Q" }],
+      GradeEssayDraftSchema,
+    );
+    expect(result.data.axisScores).toHaveLength(1);
+    expect(calls).toBe(2);
+  });
+  it("成功時は追加呼び出ししない", async () => {
+    let calls = 0;
+    const chat = async (messages: { role: string; content: string }[]) => {
+      calls += 1;
+      return validDraft;
+    };
+    const base = [{ role: "user", content: "Q" }];
+    await chatParseWithRetry(chat, base, GradeEssayDraftSchema);
+    expect(calls).toBe(1);
+    expect(base).toHaveLength(1);
+  });
+  it("2回連続失敗はthrowする", async () => {
+    let calls = 0;
+    const chat = async () => {
+      calls += 1;
+      return "not json";
+    };
+    await expect(
+      chatParseWithRetry(chat, [{ role: "user", content: "Q" }], GradeEssayDraftSchema),
+    ).rejects.toThrow();
+    expect(calls).toBe(2);
   });
 });

@@ -180,6 +180,24 @@ interface GradeRequestBody {
   excerpt?: unknown;
 }
 
+/** chat→parse一体で1回だけ修復再試行する（旧経路chatOnceと同型。transport・parse失敗の双方を拾う）。 */
+export async function chatParseWithRetry<T>(
+  chat: (messages: { role: string; content: string }[]) => Promise<string>,
+  messages: { role: string; content: string }[],
+  schema: { parse: (value: unknown) => T },
+): Promise<{ text: string; data: T }> {
+  const attempt = async (extra: { role: string; content: string }[]) => {
+    const text = await chat([...messages, ...extra]);
+    return { text, data: schema.parse(extractJson(text)) };
+  };
+  try {
+    return await attempt([]);
+  } catch {
+    // 修復再試行はcall毎1回まで（usageはcall毎に記録される）。
+    return await attempt([{ role: "user", content: STAGE_RETRY_SUFFIX }]);
+  }
+}
+
 /** essay採点要求か（type:"essay"明示またはessay kind付き）。旧review pageはrubricのみでkind無しのため旧経路に残る。 */
 function isEssayRequest(body: GradeRequestBody): boolean {
   if (body.type === "essay") return true;
@@ -310,33 +328,25 @@ async function handleEssayGrade(
     answer: input.answer,
   });
 
-  async function chatEssayCall(
-    messages: { role: string; content: string }[],
-  ): Promise<string> {
-    const opts = {
-      model,
-      contextLen: env.contextLen,
-      maxTokens: ESSAY_NUM_PREDICT,
-      signal: request.signal,
-      timeoutMs: GRADE_CALL_TIMEOUT_MS,
-      kind: "grade" as const,
-    };
-    try {
-      return await chatAndRecord(messages, opts);
-    } catch {
-      // 修復再試行はcall毎1回まで（usageはcall毎に記録される）。
-      return await chatAndRecord(
-        [...messages, { role: "user", content: STAGE_RETRY_SUFFIX }],
-        opts,
-      );
-    }
-  }
-
   try {
     // withSlotはdraft→synthの2 callsを一括で包む（同時実行1）。
     const graded = await withSlot(async (): Promise<EssayGradeValue> => {
-      const draftText = await chatEssayCall(draftMessages);
-      const draft = GradeEssayDraftSchema.parse(extractJson(draftText));
+      const chatEssay = (messages: { role: string; content: string }[]) =>
+        chatAndRecord(messages, {
+          model,
+          contextLen: env.contextLen,
+          maxTokens: ESSAY_NUM_PREDICT,
+          signal: request.signal,
+          timeoutMs: GRADE_CALL_TIMEOUT_MS,
+          kind: "grade",
+        });
+      const draftResult = await chatParseWithRetry(
+        chatEssay,
+        draftMessages,
+        GradeEssayDraftSchema,
+      );
+      const draftText = draftResult.text;
+      const draft = draftResult.data;
       const synthMessages = buildGradeEssaySynthMessages({
         question: input.question,
         axes: input.axes,
@@ -344,8 +354,12 @@ async function handleEssayGrade(
         answer: input.answer,
         draftJson: draftText,
       });
-      const synthText = await chatEssayCall(synthMessages);
-      const synth = GradeEssaySchema.parse(extractJson(synthText));
+      const synthResult = await chatParseWithRetry(
+        chatEssay,
+        synthMessages,
+        GradeEssaySchema,
+      );
+      const synth = synthResult.data;
       const resolved = resolveEssayGrade(draft, synth, input.axes);
       return {
         axisScores: synth.axisScores,
