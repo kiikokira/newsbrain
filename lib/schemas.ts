@@ -3,6 +3,7 @@
  * OllamaのJSON出力を検証する。
  */
 import { z } from "zod";
+import { skillForFormat } from "./objective-quiz";
 
 export const PROVENANCE_VALUES = ["article", "general", "inferred"] as const;
 
@@ -282,3 +283,349 @@ export const RelationsSchema = z.object({
   edges: z.array(RelationEdgeSchema).max(20),
 });
 export type Relations = z.infer<typeof RelationsSchema>;
+
+/* --------------------------------------------------------------------------
+ * Objective問題（短時間・操作式）のワイヤー契約。
+ * 旧QuizSchema / QuizEssaySchema / GradeEssaySchemaは旧カード用にそのまま残す。
+ * ------------------------------------------------------------------------ */
+
+const objectiveId = z.string().trim().min(1).max(20);
+const objectiveText = (max: number) => z.string().trim().min(1).max(max);
+
+const ObjectiveItemSchema = z
+  .object({
+    id: objectiveId,
+    text: objectiveText(70),
+  })
+  .strict();
+
+const ObjectiveWrongChoiceSchema = z
+  .object({
+    optionId: objectiveId,
+    reason: objectiveText(100),
+  })
+  .strict();
+
+const ObjectivePitfallsSchema = z.array(objectiveText(100)).max(3);
+
+const ObjectiveExplanationBaseShape = {
+  correct: objectiveText(160),
+  essayTip: objectiveText(120),
+  background: objectiveText(160),
+};
+
+const ObjectiveChoiceExplanationSchema = z
+  .object({
+    ...ObjectiveExplanationBaseShape,
+    wrongChoices: z.array(ObjectiveWrongChoiceSchema).min(1),
+  })
+  .strict();
+
+const ObjectiveNonChoiceExplanationSchema = z
+  .object({
+    ...ObjectiveExplanationBaseShape,
+    pitfalls: ObjectivePitfallsSchema.optional(),
+  })
+  .strict();
+
+const CHOICE_FORMATS = [
+  "key_point",
+  "root_cause",
+  "data_reading",
+  "claim_evidence",
+  "solution_compare",
+  "summary_accuracy",
+] as const;
+
+const GROUP_IDS = ["fact", "opinion", "inference"] as const;
+const GROUP_LABELS = {
+  fact: "事実",
+  opinion: "意見",
+  inference: "推測",
+} as const;
+
+const ObjectiveGroupSchema = z
+  .object({
+    id: z.enum(GROUP_IDS),
+    label: z.enum(["事実", "意見", "推測"]),
+  })
+  .strict();
+
+const ObjectiveRelationEdgeSchema = z
+  .object({
+    id: objectiveId,
+    from: objectiveId,
+    to: objectiveId,
+    options: z.array(objectiveText(70)).min(2).max(4),
+    answer: objectiveText(70),
+  })
+  .strict();
+
+const hasDuplicate = (values: string[]): boolean =>
+  new Set(values).size !== values.length;
+
+const hasOwn = (record: object, key: string): boolean =>
+  Object.prototype.hasOwnProperty.call(record, key);
+
+const ObjectiveChoiceQuizSchema = z
+  .object({
+    mode: z.literal("choice"),
+    format: z.enum(CHOICE_FORMATS),
+    prompt: objectiveText(160),
+    material: objectiveText(300).optional(),
+    options: z.array(ObjectiveItemSchema).min(2).max(4),
+    answerId: objectiveId,
+    explanation: ObjectiveChoiceExplanationSchema,
+  })
+  .strict()
+  .superRefine((v, ctx) => {
+    const optionIds = v.options.map((o) => o.id);
+    if (hasDuplicate(optionIds)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "optionsのidは重複させないでください",
+      });
+    }
+    if (!optionIds.includes(v.answerId)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "answerIdはoptionsのいずれかと一致させてください",
+      });
+    }
+    const expectedWrongIds = optionIds.filter((id) => id !== v.answerId);
+    const wrongIds = v.explanation.wrongChoices.map((w) => w.optionId);
+    if (
+      hasDuplicate(wrongIds) ||
+      wrongIds.length !== expectedWrongIds.length ||
+      !expectedWrongIds.every((id) => wrongIds.includes(id))
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "wrongChoicesは正解以外の全選択肢を1回ずつ含めてください",
+      });
+    }
+  });
+
+const ObjectiveOrderQuizSchema = z
+  .object({
+    mode: z.literal("order"),
+    format: z.literal("cause_order"),
+    prompt: objectiveText(160),
+    material: objectiveText(300).optional(),
+    items: z.array(ObjectiveItemSchema).min(3).max(5),
+    answerOrder: z.array(objectiveId).min(3).max(5),
+    explanation: ObjectiveNonChoiceExplanationSchema,
+  })
+  .strict()
+  .superRefine((v, ctx) => {
+    const itemIds = v.items.map((i) => i.id);
+    if (hasDuplicate(itemIds)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "itemsのidは重複させないでください",
+      });
+    }
+    const itemIdSet = new Set(itemIds);
+    if (
+      v.answerOrder.length !== itemIds.length ||
+      hasDuplicate(v.answerOrder) ||
+      !v.answerOrder.every((id) => itemIdSet.has(id))
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "answerOrderは全itemIdの順列にしてください",
+      });
+    }
+  });
+
+const ObjectiveClassifyQuizSchema = z
+  .object({
+    mode: z.literal("classify"),
+    format: z.literal("fact_opinion_inference"),
+    prompt: objectiveText(160),
+    material: objectiveText(300).optional(),
+    groups: z.array(ObjectiveGroupSchema).length(3),
+    items: z.array(ObjectiveItemSchema).min(3).max(6),
+    answer: z.record(z.string(), z.enum(GROUP_IDS)),
+    explanation: ObjectiveNonChoiceExplanationSchema,
+  })
+  .strict()
+  .superRefine((v, ctx) => {
+    const groupIds = v.groups.map((g) => g.id);
+    if (hasDuplicate(groupIds)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "groupsは事実・意見・推測を1件ずつ含めてください",
+      });
+    }
+    if (v.groups.some((g) => GROUP_LABELS[g.id] !== g.label)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "groupのlabelはidに対応する表示名と一致させてください",
+      });
+    }
+    const itemIds = v.items.map((i) => i.id);
+    if (hasDuplicate(itemIds)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "itemsのidは重複させないでください",
+      });
+    }
+    const answerKeys = Object.keys(v.answer);
+    if (
+      hasDuplicate(itemIds) ||
+      answerKeys.length !== itemIds.length ||
+      !itemIds.every((id) => hasOwn(v.answer, id))
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "answerは全itemIdを過不足なく割り当ててください",
+      });
+    }
+    const usedGroups = new Set(Object.values(v.answer));
+    if (!v.groups.every((g) => usedGroups.has(g.id))) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "すべてのgroupに1件以上割り当ててください",
+      });
+    }
+  });
+
+const ObjectiveMatchQuizSchema = z
+  .object({
+    mode: z.literal("match"),
+    format: z.literal("perspectives"),
+    prompt: objectiveText(160),
+    material: objectiveText(300).optional(),
+    lefts: z.array(ObjectiveItemSchema).min(3).max(4),
+    rights: z.array(ObjectiveItemSchema).min(3).max(4),
+    answer: z.record(z.string(), objectiveId),
+    explanation: ObjectiveNonChoiceExplanationSchema,
+  })
+  .strict()
+  .superRefine((v, ctx) => {
+    const leftIds = v.lefts.map((l) => l.id);
+    const rightIds = v.rights.map((r) => r.id);
+    if (hasDuplicate(leftIds) || hasDuplicate(rightIds)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "leftsとrightsのidはそれぞれ重複させないでください",
+      });
+    }
+    if (v.lefts.length !== v.rights.length) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "leftsとrightsは同数にしてください",
+      });
+    }
+    const answerKeys = Object.keys(v.answer);
+    const answerValues = Object.values(v.answer);
+    const rightSet = new Set(rightIds);
+    if (
+      answerKeys.length !== leftIds.length ||
+      !leftIds.every((id) => hasOwn(v.answer, id))
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "answerは全leftIdを過不足なく含めてください",
+      });
+    }
+    if (
+      answerValues.length !== rightIds.length ||
+      hasDuplicate(answerValues) ||
+      !answerValues.every((id) => rightSet.has(id))
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "answerは全rightIdへの全単射にしてください",
+      });
+    }
+  });
+
+const ObjectiveRelationQuizSchema = z
+  .object({
+    mode: z.literal("relation"),
+    format: z.literal("relation_sort"),
+    prompt: objectiveText(160),
+    material: objectiveText(300).optional(),
+    nodes: z.array(ObjectiveItemSchema).min(2).max(4),
+    edges: z.array(ObjectiveRelationEdgeSchema).min(2).max(3),
+    explanation: ObjectiveNonChoiceExplanationSchema,
+  })
+  .strict()
+  .superRefine((v, ctx) => {
+    const nodeIds = v.nodes.map((n) => n.id);
+    if (hasDuplicate(nodeIds)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "nodesのidは重複させないでください",
+      });
+    }
+    if (hasDuplicate(v.edges.map((e) => e.id))) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "edgesのidは重複させないでください",
+      });
+    }
+    const nodeIdSet = new Set(nodeIds);
+    for (const edge of v.edges) {
+      if (!nodeIdSet.has(edge.from) || !nodeIdSet.has(edge.to)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `edge ${edge.id} のfrom/toはnodesのidを参照してください`,
+        });
+      }
+      if (edge.from === edge.to) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `edge ${edge.id} に自己ループは許可しません`,
+        });
+      }
+      if (hasDuplicate(edge.options)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `edge ${edge.id} のoptionsは重複させないでください`,
+        });
+      }
+      if (!edge.options.includes(edge.answer)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `edge ${edge.id} のanswerはoptionsのいずれかと一致させてください`,
+        });
+      }
+    }
+  });
+
+/** Objective問題1問のワイヤー契約（modeで判別する5種のunion）。 */
+export const ObjectiveQuizSchema = z.discriminatedUnion("mode", [
+  ObjectiveChoiceQuizSchema,
+  ObjectiveOrderQuizSchema,
+  ObjectiveClassifyQuizSchema,
+  ObjectiveMatchQuizSchema,
+  ObjectiveRelationQuizSchema,
+]);
+export type ObjectiveQuiz = z.infer<typeof ObjectiveQuizSchema>;
+
+/** 1記事5問の客観問題セット（5問・形式重複なし・スキル3種以上）。 */
+export const ObjectiveQuizSetSchema = z
+  .object({
+    questions: z.array(ObjectiveQuizSchema).length(5),
+  })
+  .strict()
+  .superRefine((v, ctx) => {
+    const formats = v.questions.map((q) => q.format);
+    if (hasDuplicate(formats)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "同じ問題セット内で形式を重複させないでください",
+      });
+    }
+    const skills = new Set(v.questions.map((q) => skillForFormat(q.format)));
+    if (skills.size < 3) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "小論文スキルは3種類以上含めてください",
+      });
+    }
+  });
+export type ObjectiveQuizSet = z.infer<typeof ObjectiveQuizSetSchema>;
