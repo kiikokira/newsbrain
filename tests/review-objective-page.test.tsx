@@ -189,13 +189,15 @@ beforeEach(() => {
   eventStore = [];
   articleStore = [];
 
-  vi.spyOn(db.quizzes, "toArray").mockImplementation((async () => quizStore) as never);
+  vi.spyOn(db.quizzes, "toArray").mockImplementation(
+    (async () => [...quizStore]) as never,
+  );
   vi.spyOn(db.quizzes, "put").mockImplementation((async (quiz: QuizEntry) => {
     quizStore.push(quiz);
     return quiz.id;
   }) as never);
   vi.spyOn(db.attempts, "orderBy").mockReturnValue({
-    toArray: async () => attemptStore,
+    toArray: async () => [...attemptStore],
   } as never);
   vi.spyOn(db.attempts, "put").mockImplementation((async (
     attempt: AttemptEntry,
@@ -204,7 +206,7 @@ beforeEach(() => {
     return attempt.id;
   }) as never);
   vi.spyOn(db.learnEvents, "toArray").mockImplementation(
-    (async () => eventStore) as never,
+    (async () => [...eventStore]) as never,
   );
   vi.spyOn(db.learnEvents, "put").mockImplementation((async (
     event: LearnEvent,
@@ -213,7 +215,7 @@ beforeEach(() => {
     return event.id;
   }) as never);
   vi.spyOn(db.articles, "toArray").mockImplementation(
-    (async () => articleStore) as never,
+    (async () => [...articleStore]) as never,
   );
   vi.spyOn(db, "transaction").mockImplementation((async (
     ...args: unknown[]
@@ -365,6 +367,8 @@ describe("ReviewPage objective transfer integration", () => {
     );
     const answerButton = findButton(container, "回答する");
     expect(answerButton.disabled).toBe(true);
+    const skipButton = findButton(container, "あとで解く");
+    expect(skipButton.disabled).toBe(true);
     expect(
       fetchMock.mock.calls.some((call) => call[0] === "/api/analyze/transfer"),
     ).toBe(true);
@@ -391,8 +395,71 @@ describe("ReviewPage objective transfer integration", () => {
     expect(text).not.toContain("類題を準備中…");
     expect(text).toContain("元の問題文はどれか。");
     expect(hasBadge(container, "別記事の類題")).toBe(false);
+    expect(findButton(container, "あとで解く").disabled).toBe(false);
     expect(
       fetchMock.mock.calls.some((call) => call[0] === "/api/analyze/grade"),
     ).toBe(false);
+  });
+
+  it("あとで解く→2周目でも子問題を重複生成せず転用APIを再呼び出ししない", async () => {
+    const root = objectiveQuiz("root-1", "a-root", rootPayload);
+    quizStore = [root];
+    attemptStore = [makeWrongAttempt(root.id, root.articleId)];
+    eventStore = [makeDueEvent(root.id, root.articleId)];
+    articleStore = [
+      makeArticle("a-root", "元記事タイトル", { summary: "元記事の要約" }),
+      makeArticle("a-other", "別記事タイトル", {
+        savedAt: "2026-12-19T00:00:00.000Z",
+        summary: "別記事の要約",
+      }),
+    ];
+    const fetchMock = vi.fn(
+      async (_url: string, _init?: RequestInit) =>
+        new Response(
+          JSON.stringify({
+            candidateId: "c1",
+            question: otherPayload,
+            fromCache: false,
+          }),
+          { status: 200 },
+        ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { container } = await mount(React.createElement(ReviewPage));
+
+    await waitFor(
+      () => hasBadge(container, "別記事の類題"),
+      "初回の類題表示",
+    );
+    const child = quizStore.find((q) => q.parentQuizId === root.id);
+    expect(child).toBeDefined();
+    expect(quizStore.filter((q) => q.parentQuizId === root.id)).toHaveLength(1);
+    expect(vi.mocked(db.quizzes.put)).toHaveBeenCalledTimes(1);
+    expect(
+      fetchMock.mock.calls.filter(
+        (call) => call[0] === "/api/analyze/transfer",
+      ),
+    ).toHaveLength(1);
+
+    // あとで解く → 2周目（同じルートが再表示される）
+    await click(findButton(container, "あとで解く"));
+
+    await waitFor(
+      () =>
+        hasBadge(container, "別記事の類題") &&
+        !(container.textContent ?? "").includes("類題を準備中…"),
+      "2周目の類題再表示",
+    );
+    await flush();
+
+    expect(quizStore.filter((q) => q.parentQuizId === root.id)).toHaveLength(1);
+    expect(vi.mocked(db.quizzes.put)).toHaveBeenCalledTimes(1);
+    expect(
+      fetchMock.mock.calls.filter(
+        (call) => call[0] === "/api/analyze/transfer",
+      ),
+    ).toHaveLength(1);
+    expect(quizStore.find((q) => q.parentQuizId === root.id)?.id).toBe(child?.id);
   });
 });

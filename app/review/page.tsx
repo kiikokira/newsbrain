@@ -356,6 +356,14 @@ export default function ReviewPage() {
       articles,
     })
       .then((result) => {
+        if (result.usedTransfer && result.quiz.id !== currentQuiz.id) {
+          const savedChild = result.quiz;
+          setQuizzes((prev) =>
+            prev.some((q) => q.id === savedChild.id)
+              ? prev
+              : [...prev, savedChild],
+          );
+        }
         if (cancelled) return;
         resolvingRef.current = null;
         setResolvedDisplay({
@@ -1135,7 +1143,9 @@ async function saveKnowledgeForArticle(
                           s ? advanceAfterSkip(s, currentQuiz.id) : s,
                         )
                       }
-                      disabled={grading[currentQuiz.id] === true}
+                      disabled={
+                        grading[currentQuiz.id] === true || resolving
+                      }
                       className="rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium disabled:opacity-50 dark:border-slate-700"
                     >
                       あとで解く
