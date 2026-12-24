@@ -1,9 +1,8 @@
 /**
- * サーバー専用: 小論文問題生成（essay 3問のみ・kind付き）。
- * 通信は lib/ollama-server の共有ヘルパー chatOllama に集約し、
- * 直接fetchしない。同時実行1（サーバー内ミューテックス）、
- * 前方chunk優先、24hキャッシュ、format:"json"＋Zod検証＋修復再試行1回。
- * AI不通時は指定文言のみで偽結果なし。
+ * サーバー専用: 5問一括の客観問題生成（1回のAI呼び出し＋修復再試行1回）。
+ * 通信は lib/ai/routeChat の chatAndRecord 経由（直接fetchしない）。
+ * 同時実行1（withSlot）、共有問題バンク（D1/メモリ）で再利用する。
+ * 不正な出力からは偽問題を作らず、502でエラーを返す。
  */
 import { NextResponse } from "next/server";
 import { getEnv } from "../../../../lib/env";
@@ -22,19 +21,19 @@ import {
   resolveRequestModel,
 } from "../../../../lib/ai/routeChat";
 import { withSlot } from "../../../../lib/mutex";
-import { chunkText, pickPrimaryChunks } from "../../../../lib/chunk";
-import { cacheGet, cacheKey, cacheSet, hashArticle } from "../../../../lib/cache";
+import { cacheKey, hashArticle } from "../../../../lib/cache";
 import {
   QUIZ_PROMPT_VERSION,
   STAGE_RETRY_SUFFIX,
-  buildQuizEssayMessages,
+  buildQuizMessages,
 } from "../../../../lib/prompts";
 import {
-  ESSAY_AXES,
-  ESSAY_KINDS,
-  QuizEssaySchema,
-  type QuizEssay,
+  ObjectiveQuizSetSchema,
+  type ObjectiveQuiz,
+  type ObjectiveQuizSet,
 } from "../../../../lib/schemas";
+import { ungroundedNumbers } from "../../../../lib/objective-grounding";
+import { getQuizBank, putQuizBank } from "../../../../lib/quiz-bank";
 
 export const OLLAMA_DOWN_MESSAGE =
   "Ollamaに接続できません。Ollamaを起動してから、もう一度お試しください。";
@@ -42,8 +41,8 @@ export const NO_MODEL_MESSAGE =
   "AIモデルが見つかりません。Ollamaにモデルをインストールしてください。";
 export const UNKNOWN_MESSAGE = "確認できない";
 
-const OLLAMA_TIMEOUT_MS = 120_000;
-const NUM_PREDICT = 2048;
+const NUM_PREDICT = 4096;
+const QUIZ_SOURCE_LIMIT = 4000;
 
 interface StageCall {
   model: string;
@@ -64,15 +63,6 @@ function extractJson(text: unknown): unknown {
   return JSON.parse(raw.slice(start, end + 1));
 }
 
-function extractContent(data: unknown): string {
-  const content = (data as { message?: { content?: unknown } } | null)?.message
-    ?.content;
-  if (typeof content !== "string" || content.trim() === "") {
-    throw new Error("JSONとして読めませんでした");
-  }
-  return content;
-}
-
 async function chatContent(
   messages: ChatOllamaMessage[],
   opts: StageCall,
@@ -86,20 +76,36 @@ async function chatContent(
   });
 }
 
-/** 小論文問題を1段階で実行する。JSON崩れ時は修復再試行1回のみ。 */
-async function runQuiz(
-  messages: ChatOllamaMessage[],
-  opts: StageCall,
-): Promise<QuizEssay> {
-  const first = await chatContent(messages, opts);
-  try {
-    const parsed = QuizEssaySchema.safeParse(extractJson(first));
-    if (parsed.success) return parsed.data;
-  } catch {
-    // 正規化パースへ
+/** スキーマと数値グラウンディングを満たす5問セットだけを返す。 */
+function parseObjectiveSet(raw: unknown, source: string): ObjectiveQuizSet | null {
+  const parsed = ObjectiveQuizSetSchema.safeParse(raw);
+  if (!parsed.success) return null;
+  for (const question of parsed.data.questions) {
+    if (ungroundedNumbers(question, source).length > 0) return null;
   }
-  const norm1 = normalizeQuizEssayText(first);
-  if (norm1) return norm1;
+  return parsed.data;
+}
+
+function parseQuizSetText(text: string, source: string): ObjectiveQuizSet | null {
+  let raw: unknown;
+  try {
+    raw = extractJson(text);
+  } catch {
+    return null;
+  }
+  return parseObjectiveSet(raw, source);
+}
+
+/** 1回生成し、不正（JSON崩れ・スキーマ不一致・数値不一致）なら修復再試行1回。 */
+async function generateQuiz(
+  source: string,
+  opts: StageCall,
+): Promise<ObjectiveQuizSet> {
+  const messages = buildQuizMessages(source);
+  const first = await chatContent(messages, opts);
+  const firstSet = parseQuizSetText(first, source);
+  if (firstSet) return firstSet;
+
   const second = await chatContent(
     [
       ...messages,
@@ -108,71 +114,22 @@ async function runQuiz(
     ],
     opts,
   );
-  try {
-    const parsed = QuizEssaySchema.safeParse(extractJson(second));
-    if (parsed.success) return parsed.data;
-  } catch {
-    // 正規化パースへ
-  }
-  const norm2 = normalizeQuizEssayText(second);
-  if (norm2) return norm2;
+  const secondSet = parseQuizSetText(second, source);
+  if (secondSet) return secondSet;
   throw new Error(UNKNOWN_MESSAGE);
 }
 
-/**
- * AIの表記ゆれを吸収してQuizEssayへ正規化する。
- * kind/axesの前後空白を丸め、question≦300字・rubricHints≦200字／観点に切り詰め、
- * essay以外の旧型（choice/truefalse/short）は捨てる。
- * 3問・kind被り2件までの仕様を満たすものだけ残す。
- * 満たせないものは捨てる（偽の問題は作らない）。
- */
-function normalizeQuizEssayText(text: string): QuizEssay | null {
-  let raw: unknown;
+async function readBankedSet(
+  key: string,
+  source: string,
+): Promise<ObjectiveQuizSet | null> {
   try {
-    raw = extractJson(text);
+    const payload = await getQuizBank(key);
+    if (payload === null) return null;
+    return parseObjectiveSet(payload, source);
   } catch {
     return null;
   }
-  if (typeof raw !== "object" || raw === null) return null;
-  const list = (raw as { questions?: unknown }).questions;
-  if (!Array.isArray(list)) return null;
-  const out: QuizEssay["questions"] = [];
-  for (const q of list.slice(0, 10)) {
-    if (typeof q !== "object" || q === null) continue;
-    const o = q as Record<string, unknown>;
-    const kind = typeof o.kind === "string" ? o.kind.trim() : "";
-    if (!(ESSAY_KINDS as readonly string[]).includes(kind)) continue;
-    const question =
-      typeof o.question === "string" ? o.question.trim().slice(0, 300) : "";
-    if (question === "") continue;
-    if (!Array.isArray(o.axes)) continue;
-    const axes = [...new Set(
-      (o.axes as unknown[])
-        .filter((a): a is string => typeof a === "string")
-        .map((a) => a.trim())
-        .filter((a) => (ESSAY_AXES as readonly string[]).includes(a)),
-    )].slice(0, 4);
-    if (axes.length < 3) continue;
-    const hintsRaw =
-      typeof o.rubricHints === "object" && o.rubricHints !== null
-        ? (o.rubricHints as Record<string, unknown>)
-        : {};
-    const rubricHints: Record<string, string> = {};
-    for (const axis of axes) {
-      const hint = hintsRaw[axis];
-      if (typeof hint !== "string" || hint.trim() === "") continue;
-      rubricHints[axis] = hint.trim().slice(0, 200);
-    }
-    if (axes.some((axis) => typeof rubricHints[axis] !== "string")) continue;
-    out.push({
-      kind: kind as QuizEssay["questions"][number]["kind"],
-      question,
-      axes: axes as QuizEssay["questions"][number]["axes"],
-      rubricHints: rubricHints as QuizEssay["questions"][number]["rubricHints"],
-    });
-  }
-  const parsed = QuizEssaySchema.safeParse({ questions: out });
-  return parsed.success ? parsed.data : null;
 }
 
 export async function POST(request: Request) {
@@ -194,10 +151,15 @@ export async function POST(request: Request) {
     model = resolved.model;
     isCloudModel = resolved.isCloudModel;
   } catch {
-    return NextResponse.json({ message: "有料モデルはWorkers Freeでは利用できません" }, { status: 400 });
+    return NextResponse.json(
+      { message: "有料モデルはWorkers Freeでは利用できません" },
+      { status: 400 },
+    );
   }
   if (!isCloudModel) {
-    const base = resolveBaseUrl(typeof body.baseUrl === "string" ? body.baseUrl : undefined);
+    const base = resolveBaseUrl(
+      typeof body.baseUrl === "string" ? body.baseUrl : undefined,
+    );
     try {
       assertLocalOllamaUrl(base);
     } catch {
@@ -205,38 +167,45 @@ export async function POST(request: Request) {
     }
   }
 
-  const chunks = chunkText(text);
-  if (chunks.length === 0) {
-    return NextResponse.json({ message: UNKNOWN_MESSAGE }, { status: 400 });
-  }
-  // 前方chunk優先: 先頭から最大3件を入力予算内に収める
-  const primary = pickPrimaryChunks(chunks).join("\n\n").slice(0, inputBudgetChars(env.contextLen));
+  const budget = inputBudgetChars(env.contextLen);
+  const source = text
+    .trim()
+    .slice(0, Math.min(QUIZ_SOURCE_LIMIT, budget));
+  const key = cacheKey(hashArticle(source), model, QUIZ_PROMPT_VERSION);
 
-  const key = cacheKey(hashArticle(text), model, QUIZ_PROMPT_VERSION);
-  const cached = cacheGet<QuizEssay>(key);
-  if (cached) return NextResponse.json({ ...cached, fromCache: true });
+  const cached = await readBankedSet(key, source);
+  if (cached) {
+    return NextResponse.json({ questions: cached.questions, fromCache: true });
+  }
 
   try {
-    const result = await withSlot(async (): Promise<QuizEssay> => {
-      const opts: StageCall = {
-        model,
-        contextLen: env.contextLen,
-        signal: request.signal,
-      };
-      const data = await runQuiz(buildQuizEssayMessages(primary), opts);
-      return {
-        questions: data.questions.map((q) => ({
-          kind: q.kind,
-          question: q.question.slice(0, 300),
-          axes: [...q.axes],
-          rubricHints: Object.fromEntries(
-            Object.entries(q.rubricHints).map(([axis, hint]) => [axis, hint.slice(0, 200)]),
-          ) as QuizEssay["questions"][number]["rubricHints"],
-        })),
-      };
-    });
-    cacheSet(key, result);
-    return NextResponse.json({ ...result, fromCache: false });
+    const result = await withSlot(
+      async (): Promise<{ questions: ObjectiveQuiz[]; fromCache: boolean }> => {
+        const banked = await readBankedSet(key, source);
+        if (banked) {
+          return { questions: banked.questions, fromCache: true };
+        }
+        const opts: StageCall = {
+          model,
+          contextLen: env.contextLen,
+          signal: request.signal,
+        };
+        const data = await generateQuiz(source, opts);
+        const set: ObjectiveQuizSet = { questions: data.questions };
+        try {
+          await putQuizBank({
+            key,
+            promptVersion: QUIZ_PROMPT_VERSION,
+            model,
+            payload: set,
+          });
+        } catch {
+          // バンク保存失敗でも生成結果は返す
+        }
+        return { questions: set.questions, fromCache: false };
+      },
+    );
+    return NextResponse.json(result);
   } catch (e) {
     if (e instanceof OllamaChatError) {
       const message =

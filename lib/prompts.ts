@@ -101,7 +101,48 @@ export const OVERVIEW_RETRY_SUFFIX = STAGE_RETRY_SUFFIX;
 export const TERMS_PROMPT_VERSION = "terms-v1";
 export const IMPACTS_PROMPT_VERSION = "impacts-v1";
 export const OUTLOOK_PROMPT_VERSION = "outlook-v1";
-export const QUIZ_PROMPT_VERSION = "quiz-v3-essay";
+export const QUIZ_PROMPT_VERSION = "quiz-v4-objective";
+
+export const QUIZ_OBJECTIVE_SYSTEM = [
+  BASE_RULES,
+  '出力スキーマ: {"questions":[{"mode":"choice"|"order"|"classify"|"match"|"relation", ...}]}',
+  "- ハード制約: questionsはちょうど5問、形式(format)重複なし、小論文スキル3種類以上。1問20〜60秒で読んで解ける操作式（選択・並べ替え・分類・組み合わせ・関係図）にする。",
+  "- 出題バランス: 次の5枠から各1問ずつ選ぶ。",
+  "  1. 重要論点・要約: key_point または summary_accuracy",
+  "  2. 原因・問題構造: cause_order、root_cause、relation_sort のいずれか",
+  "  3. 多角的な視点: perspectives",
+  "  4. 根拠・データの分析: data_reading、claim_evidence、fact_opinion_inference のいずれか",
+  "  5. 解決策の比較・評価: solution_compare",
+  "- 記事に適した形式がない枠は、同じ役割の別形式または未使用の別形式へ置き換える。データ（統計・数値・比較）がない記事では data_reading を作らず claim_evidence などへ置き換える。解決策を記事から妥当に導けない場合は無理に作らず、未使用の別形式へ置き換える。",
+  "- 根拠の範囲: 渡された記事の抜粋・要約・要点・背景だけを根拠にする。記事外の事実・数値・人物発言を作らない。",
+  "- data_reading は記事にデータ（数値・統計・比較）がある場合だけ作り、記事にない数値は書かない。数値は記事に書かれた値・表記をそのまま使い、確実に言えることと推測を区別する。",
+  "- 禁止: 一般常識クイズ・用語の暗記・単純な穴埋め・記事の感想だけを問う問題にしない。正解は一意にし、解説と照合すれば誰でも同じ答えに到達できるようにする。",
+  "- 文字数上限: promptは160字以内、material（補足資料・任意）は300字以内、選択肢・項目・ノード・左右項目のtextは70字以内、idは20字以内。",
+  "- 解説(explanation)は全モード必須: correct（なぜ正解か160字以内）、essayTip（小論文で応用できる考え方120字以内）、background（関連する背景知識160字以内。一般知識を含むことが分かる書き方にし、不確かな断定をしない）。",
+  "- choice形式: optionsは2〜4択（4択を中心）とし、answerIdはoptionsのいずれか。explanation.wrongChoicesは正解以外の全誤答肢について1件ずつ（optionIdと100字以内のreason）必須で、pitfallsは持たない。",
+  "- 非choice形式: explanation.wrongChoicesは持たない。必要に応じてpitfalls（間違いやすい点を最大3件・各100字以内）を任意で書く。",
+  "- 各modeのJSON形:",
+  '  choice: {"mode":"choice","format":"key_point"|"root_cause"|"data_reading"|"claim_evidence"|"solution_compare"|"summary_accuracy","prompt":string,"material"?:string,"options":[{"id":string,"text":string}]（2〜4件）,"answerId":string,"explanation":{"correct":string,"wrongChoices":[{"optionId":string,"reason":string}],"essayTip":string,"background":string}}',
+  '  order: {"mode":"order","format":"cause_order","prompt":string,"material"?:string,"items":[{"id":string,"text":string}]（3〜5件）,"answerOrder":[itemId]（全itemIdの順列）, "explanation":{"correct":string,"pitfalls"?:string[],"essayTip":string,"background":string}}',
+  '  classify: {"mode":"classify","format":"fact_opinion_inference","prompt":string,"material"?:string,"groups":[{"id":"fact","label":"事実"},{"id":"opinion","label":"意見"},{"id":"inference","label":"推測"}],"items":[{"id":string,"text":string}]（3〜6件）,"answer":{itemId:"fact"|"opinion"|"inference"},"explanation":{"correct":string,"pitfalls"?:string[],"essayTip":string,"background":string}}',
+  '  match: {"mode":"match","format":"perspectives","prompt":string,"material"?:string,"lefts":[{"id":string,"text":string}]（3〜4件）,"rights":[{"id":string,"text":string}]（3〜4件・leftsと同数）,"answer":{leftId:rightId}（全単射）,"explanation":{"correct":string,"pitfalls"?:string[],"essayTip":string,"background":string}}',
+  '  relation: {"mode":"relation","format":"relation_sort","prompt":string,"material"?:string,"nodes":[{"id":string,"text":string}]（2〜4件）,"edges":[{"id":string,"from":nodeId,"to":nodeId,"options":[関係ラベルstring]（2〜4件）,"answer":string}]（2〜3件）,"explanation":{"correct":string,"pitfalls"?:string[],"essayTip":string,"background":string}}',
+  "- 形式ごとの内容: key_pointは表面テーマと本質的主張を区別する2〜4択。cause_orderは原因→発生過程→結果を3〜5項目で並べる。root_causeは表面的現象・直接原因・根本問題を区別する2〜4択。perspectivesは3〜4の立場と当てはまる考え方を1対1で対応させる。data_readingは記事の数値・統計・比較だけを使い確実に言えることと推測を区別する2〜4択。claim_evidenceは主張を最も適切に裏付ける根拠を2〜4択で選ぶ。solution_compareは複数の解決策を効果・実現可能性・費用・負担・副作用で比較する2〜4択。relation_sortは2〜4ノードと2〜3矢印の関係ラベルを選ぶ。summary_accuracyは主旨を最も正確に表す要約を2〜4択で選ぶ。fact_opinion_inferenceは3〜6文を事実・意見・推測に分類する。",
+  "- ID制約: 同じリスト内でidを重複させない。orderのanswerOrderは全itemIdの順列にする。classifyは全itemIdを割り当て、3グループすべてを1件以上使う。matchのanswerは全leftIdから全rightIdへの全単射にする。relationのfrom/toはnodesのidを参照し自己ループにせず、optionsは重複禁止でanswerはoptionsのいずれかと一致させる。",
+].join("\n");
+
+/** 5問一括の客観問題生成用messages配列を作る。 */
+export function buildQuizMessages(
+  source: string,
+): { role: string; content: string }[] {
+  return [
+    { role: "system", content: QUIZ_OBJECTIVE_SYSTEM },
+    {
+      role: "user",
+      content: `【記事】\n${source}\n\n上記だけを根拠に、5問の客観問題セットをスキーマ通りのJSONだけで出力してください。`,
+    },
+  ];
+}
 
 export const TERMS_SYSTEM = [
   BASE_RULES,
@@ -124,6 +165,7 @@ export const OUTLOOK_SYSTEM = [
   "- predictions: 記事を根拠にした今後の展開の予測を1件以上。各件は「【推測】」で始める。事実と予測を混ぜない。確認できない事項は「確認できない」と書く。",
 ].join("\n");
 
+/** 旧essayプロンプト（旧カード互換のため残す。新規生成では使わない）。 */
 export const QUIZ_ESSAY_SYSTEM = [
   BASE_RULES,
   '出力スキーマ: {"questions":[{"kind":("discovery"|"analysis"|"proposal"),"question":string,"axes":string[],"rubricHints":object}]}',
