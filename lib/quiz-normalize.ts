@@ -3,8 +3,11 @@
  * 内容の補完や推測は行わず、意味が一意に決まる表現の変換だけを行う。
  * 不明なフィールドや不正な値はそのまま残し、厳密スキーマ検証で拒否させる。
  */
+import { OBJECTIVE_QUIZ_FORMATS } from "./objective-quiz";
 
 type UnknownRecord = Record<string, unknown>;
+
+const OBJECTIVE_FORMAT_KEYS = new Set<string>(OBJECTIVE_QUIZ_FORMATS);
 
 function isPlainObject(value: unknown): value is UnknownRecord {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -195,6 +198,20 @@ export function normalizeObjectiveQuestionInput(raw: unknown): unknown {
   if (!isPlainObject(raw)) return raw;
   let next: UnknownRecord | null = null;
 
+  const ownFormat = typeof raw.format === "string" ? raw.format : undefined;
+  if (
+    Object.keys(raw).some(
+      (key) => OBJECTIVE_FORMAT_KEYS.has(key) && key !== ownFormat,
+    )
+  ) {
+    const cleaned: UnknownRecord = {};
+    for (const [key, value] of Object.entries(raw)) {
+      if (OBJECTIVE_FORMAT_KEYS.has(key) && key !== ownFormat) continue;
+      cleaned[key] = value;
+    }
+    next = cleaned;
+  }
+
   const explanation = raw.explanation;
   if (
     isPlainObject(explanation) &&
@@ -203,7 +220,7 @@ export function normalizeObjectiveQuestionInput(raw: unknown): unknown {
     const normalizedWrong = normalizeWrongChoices(explanation.wrongChoices);
     if (normalizedWrong !== explanation.wrongChoices) {
       next = {
-        ...raw,
+        ...(next ?? raw),
         explanation: { ...explanation, wrongChoices: normalizedWrong },
       };
     }

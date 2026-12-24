@@ -103,6 +103,29 @@ const dataReadingQuestion = (): Draft => ({
   },
 });
 
+const classifyQuestion = (): Draft => ({
+  mode: "classify",
+  format: "fact_opinion_inference",
+  prompt: "各文を事実・意見・推測に分類せよ。",
+  groups: [
+    { id: "fact", label: "事実" },
+    { id: "opinion", label: "意見" },
+    { id: "inference", label: "推測" },
+  ],
+  items: [
+    { id: "c1", text: "売上は1000億円だった。" },
+    { id: "c2", text: "この政策は妥当だ。" },
+    { id: "c3", text: "来年は拡大するだろう。" },
+  ],
+  answer: { c1: "fact", c2: "opinion", c3: "fact" },
+  explanation: {
+    correct: "客観的記述・筆者の評価・将来の見通しを区別する。",
+    pitfalls: ["意見と推測を混同しない。"],
+    essayTip: "事実と意見を分ける。",
+    background: "背景知識。",
+  },
+});
+
 const normalSet = (): { questions: Draft[] } => ({
   questions: [
     choiceQuestion("key_point"),
@@ -419,6 +442,91 @@ describe("normalizeObjectiveQuizSetInput", () => {
     expect(normalizeObjectiveQuizSetInput([])).toEqual([]);
     const noQuestions = { extra: 1 };
     expect(normalizeObjectiveQuizSetInput(noQuestions)).toBe(noQuestions);
+  });
+});
+
+describe("normalizeObjectiveQuestionInput classify and stray keys", () => {
+  it("未使用groupがあっても全itemが有効に割り当てられていれば通る", () => {
+    const raw = classifyQuestion();
+    raw.answer = { c1: "fact", c2: "opinion", c3: "fact" };
+
+    const normalized = normalizeObjectiveQuestionInput(raw);
+
+    expect(ObjectiveQuizSchema.safeParse(normalized).success).toBe(true);
+  });
+
+  it("別形式名の余分なキーを落とし、入力を変更しない", () => {
+    const raw = classifyQuestion();
+    raw.solution_compare = "stray-value";
+    const snapshot = clone(raw);
+    deepFreeze(raw);
+
+    const normalized = normalizeObjectiveQuestionInput(raw) as Draft;
+
+    expect(normalized).not.toBe(raw);
+    expect("solution_compare" in normalized).toBe(false);
+    expect(raw).toEqual(snapshot);
+    expect("solution_compare" in raw).toBe(true);
+    expect(ObjectiveQuizSchema.safeParse(normalized).success).toBe(true);
+  });
+
+  it("任意の未知キーは落とさず厳密スキーマで拒否させる", () => {
+    const raw = classifyQuestion();
+    raw.unexpected = "x";
+
+    const normalized = normalizeObjectiveQuestionInput(raw) as Draft;
+
+    expect(normalized.unexpected).toBe("x");
+    expect(ObjectiveQuizSchema.safeParse(normalized).success).toBe(false);
+  });
+
+  it("自身のformatと同じ名前のキーは落とさない", () => {
+    const raw = classifyQuestion();
+    raw.fact_opinion_inference = "same-as-own-format";
+
+    const normalized = normalizeObjectiveQuestionInput(raw) as Draft;
+
+    expect(normalized.fact_opinion_inference).toBe("same-as-own-format");
+    expect(ObjectiveQuizSchema.safeParse(normalized).success).toBe(false);
+  });
+
+  it("別形式名キーの除去とwrongChoicesのtext正規化を同時に行う", () => {
+    const raw = choiceQuestion();
+    raw.solution_compare = "stray";
+    raw.explanation.wrongChoices = [
+      { optionId: "o1", text: "表面的なテーマにとどまっている。" },
+      { optionId: "o3", text: "本文に根拠がない。" },
+    ];
+
+    const normalized = normalizeObjectiveQuestionInput(raw) as Draft;
+
+    expect("solution_compare" in normalized).toBe(false);
+    expect(normalized.explanation.wrongChoices).toEqual([
+      { optionId: "o1", reason: "表面的なテーマにとどまっている。" },
+      { optionId: "o3", reason: "本文に根拠がない。" },
+    ]);
+    expect(ObjectiveQuizSchema.safeParse(normalized).success).toBe(true);
+  });
+
+  it("set正規化でもclassifyの未使用groupと別形式名キーを扱える", () => {
+    const raw = normalSet();
+    raw.questions[2] = classifyQuestion();
+    raw.questions[2].solution_compare = "stray";
+    for (const q of raw.questions) {
+      if (q.mode === "choice") {
+        q.explanation.wrongChoices = q.explanation.wrongChoices.map((w: Draft) => ({
+          optionId: w.optionId,
+          text: w.reason,
+        }));
+      }
+    }
+    raw.questions[1].answerOrder = ["結果", "原因", "発生過程"];
+
+    const normalized = normalizeObjectiveQuizSetInput(raw) as { questions: Draft[] };
+    const parsed = ObjectiveQuizSetSchema.safeParse(normalized);
+
+    expect(parsed.success).toBe(true);
+    expect("solution_compare" in normalized.questions[2]).toBe(false);
   });
 });
 

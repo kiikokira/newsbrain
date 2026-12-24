@@ -108,6 +108,29 @@ const dataReadingQuestion = (): Draft => ({
   },
 });
 
+const classifyQuestion = (): Draft => ({
+  mode: "classify",
+  format: "fact_opinion_inference",
+  prompt: "各文を事実・意見・推測に分類せよ。",
+  groups: [
+    { id: "fact", label: "事実" },
+    { id: "opinion", label: "意見" },
+    { id: "inference", label: "推測" },
+  ],
+  items: [
+    { id: "c1", text: "売上は1000億円だった。" },
+    { id: "c2", text: "この政策は妥当だ。" },
+    { id: "c3", text: "来年は拡大するだろう。" },
+  ],
+  answer: { c1: "fact", c2: "opinion", c3: "fact" },
+  explanation: {
+    correct: "客観的記述・筆者の評価・将来の見通しを区別する。",
+    pitfalls: ["意見と推測を混同しない。"],
+    essayTip: "事実と意見を分ける。",
+    background: "背景知識。",
+  },
+});
+
 const normalSet = (): { questions: Draft[] } => ({
   questions: [
     choiceQuestion("key_point"),
@@ -169,6 +192,7 @@ describe("objective quiz prompt", () => {
     expect(system).toContain("多角的");
     expect(system).toContain("根拠");
     expect(system).toContain("解決策");
+    expect(system).toContain("使われないグループがあってもよい");
   });
 
   it("旧essay用プロンプトは旧カード互換のため残る", () => {
@@ -283,6 +307,49 @@ describe("POST /api/analyze/quiz objective generation", () => {
     expect(order?.mode).toBe("order");
     if (order?.mode === "order") {
       expect(order.answerOrder).toEqual(["i2", "i3", "i1"]);
+    }
+  });
+
+  it("classifyの未使用groupと余分な別形式名キーとwrongChoicesのtextを正規化して1回で成功する", async () => {
+    const drifted = clone(normalSet()) as { questions: Draft[] };
+    const classify = classifyQuestion();
+    classify.solution_compare = "stray-value";
+    drifted.questions[2] = classify;
+    for (const q of drifted.questions) {
+      if (q.mode === "choice") {
+        q.explanation.wrongChoices = q.explanation.wrongChoices.map(
+          (w: Draft) => ({ optionId: w.optionId, text: w.reason }),
+        );
+      }
+    }
+    mockedChat.mockResolvedValue(JSON.stringify(drifted));
+
+    const res = await postQuiz({ text: SOURCE });
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      questions: ObjectiveQuiz[];
+      fromCache: boolean;
+    };
+    expect(body.fromCache).toBe(false);
+    expect(body.questions).toHaveLength(5);
+    expect(
+      ObjectiveQuizSetSchema.safeParse({ questions: body.questions }).success,
+    ).toBe(true);
+    expect(mockedChat).toHaveBeenCalledTimes(1);
+    const classifyOut = body.questions.find((q) => q.mode === "classify");
+    expect(classifyOut?.mode).toBe("classify");
+    expect(classifyOut).not.toHaveProperty("solution_compare");
+    if (classifyOut?.mode === "classify") {
+      expect(classifyOut.answer).toEqual({ c1: "fact", c2: "opinion", c3: "fact" });
+    }
+    const keyPoint = body.questions.find((q) => q.format === "key_point");
+    expect(keyPoint?.mode).toBe("choice");
+    if (keyPoint?.mode === "choice") {
+      expect(keyPoint.explanation.wrongChoices).toEqual([
+        { optionId: "o1", reason: "表面的なテーマにとどまっている。" },
+        { optionId: "o3", reason: "本文に根拠がない。" },
+      ]);
     }
   });
 

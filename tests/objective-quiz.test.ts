@@ -347,15 +347,12 @@ describe("objective quiz schema", () => {
     }
   });
 
-  it("classifyの未割当・未知group・未使用group・label不一致を拒否する", () => {
+  it("classifyの未割当・未知group・label不一致を拒否し、未使用groupを許可する", () => {
     const unassigned = classifyQuestion();
     delete unassigned.answer.c3;
 
     const unknownGroup = classifyQuestion();
     unknownGroup.answer.c3 = "unknown";
-
-    const unusedGroup = classifyQuestion();
-    unusedGroup.answer = { c1: "fact", c2: "opinion", c3: "fact" };
 
     const labelMismatch = classifyQuestion();
     labelMismatch.groups[0].label = "意見";
@@ -363,15 +360,17 @@ describe("objective quiz schema", () => {
     const extraAssignment = classifyQuestion();
     extraAssignment.answer.c4 = "fact";
 
-    for (const q of [
-      unassigned,
-      unknownGroup,
-      unusedGroup,
-      labelMismatch,
-      extraAssignment,
-    ]) {
+    for (const q of [unassigned, unknownGroup, labelMismatch, extraAssignment]) {
       expect(ObjectiveQuizSchema.safeParse(q).success).toBe(false);
     }
+
+    const unusedGroup = classifyQuestion();
+    unusedGroup.answer = { c1: "fact", c2: "opinion", c3: "fact" };
+    expect(ObjectiveQuizSchema.safeParse(unusedGroup).success).toBe(true);
+
+    const singleGroup = classifyQuestion();
+    singleGroup.answer = { c1: "fact", c2: "fact", c3: "fact" };
+    expect(ObjectiveQuizSchema.safeParse(singleGroup).success).toBe(true);
   });
 
   it("matchの非全単射を拒否する", () => {

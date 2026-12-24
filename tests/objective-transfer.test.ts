@@ -120,6 +120,7 @@ describe("quiz transfer prompt", () => {
     expect(system).toContain("単純コピー");
     expect(system).toContain("1問のみ");
     expect(system).toContain("data_reading");
+    expect(system).toContain("使われないグループがあってもよい");
 
     for (const id of ["c1", "c2"]) {
       expect(all).toContain(id);

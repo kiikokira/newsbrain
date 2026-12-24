@@ -482,13 +482,6 @@ const ObjectiveClassifyQuizSchema = z
         message: "answerは全itemIdを過不足なく割り当ててください",
       });
     }
-    const usedGroups = new Set(Object.values(v.answer));
-    if (!v.groups.every((g) => usedGroups.has(g.id))) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "すべてのgroupに1件以上割り当ててください",
-      });
-    }
   });
 
 const ObjectiveMatchQuizSchema = z

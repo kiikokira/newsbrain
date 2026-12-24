@@ -129,7 +129,7 @@ export const QUIZ_OBJECTIVE_SYSTEM = [
   '  match: {"mode":"match","format":"perspectives","prompt":string,"material"?:string,"lefts":[{"id":string,"text":string}]（3〜4件）,"rights":[{"id":string,"text":string}]（3〜4件・leftsと同数）,"answer":{leftId:rightId}（全単射）,"explanation":{"correct":string,"pitfalls"?:string[],"essayTip":string,"background":string}}',
   '  relation: {"mode":"relation","format":"relation_sort","prompt":string,"material"?:string,"nodes":[{"id":string,"text":string}]（2〜4件）,"edges":[{"id":string,"from":nodeId,"to":nodeId,"options":[関係ラベルstring]（2〜4件）,"answer":string}]（2〜3件）,"explanation":{"correct":string,"pitfalls"?:string[],"essayTip":string,"background":string}}',
   "- 形式ごとの内容: key_pointは表面テーマと本質的主張を区別する2〜4択。cause_orderは原因→発生過程→結果を3〜5項目で並べる。root_causeは表面的現象・直接原因・根本問題を区別する2〜4択。perspectivesは3〜4の立場と当てはまる考え方を1対1で対応させる。data_readingは記事の数値・統計・比較だけを使い確実に言えることと推測を区別する2〜4択。claim_evidenceは主張を最も適切に裏付ける根拠を2〜4択で選ぶ。solution_compareは複数の解決策を効果・実現可能性・費用・負担・副作用で比較する2〜4択。relation_sortは2〜4ノードと2〜3矢印の関係ラベルを選ぶ。summary_accuracyは主旨を最も正確に表す要約を2〜4択で選ぶ。fact_opinion_inferenceは3〜6文を事実・意見・推測に分類する。",
-  "- ID制約: 同じリスト内でidを重複させない。orderのanswerOrderは全itemIdの順列にする。classifyは全itemIdを割り当て、3グループすべてを1件以上使う。matchのanswerは全leftIdから全rightIdへの全単射にする。relationのfrom/toはnodesのidを参照し自己ループにせず、optionsは重複禁止でanswerはoptionsのいずれかと一致させる。",
+  "- ID制約: 同じリスト内でidを重複させない。orderのanswerOrderは全itemIdの順列にする。classifyはgroupsを事実・意見・推測の固定3グループとし、全itemIdをfact/opinion/inferenceのいずれかに割り当てる（使われないグループがあってもよい）。matchのanswerは全leftIdから全rightIdへの全単射にする。relationのfrom/toはnodesのidを参照し自己ループにせず、optionsは重複禁止でanswerはoptionsのいずれかと一致させる。",
 ].join("\n");
 
 /** 5問一括の客観問題生成用messages配列を作る。 */
@@ -168,7 +168,7 @@ export const QUIZ_TRANSFER_SYSTEM = [
   '  classify: {"mode":"classify","format":"fact_opinion_inference","prompt":string,"material"?:string,"groups":[{"id":"fact","label":"事実"},{"id":"opinion","label":"意見"},{"id":"inference","label":"推測"}],"items":[{"id":string,"text":string}]（3〜6件）,"answer":{itemId:"fact"|"opinion"|"inference"},"explanation":{"correct":string,"pitfalls"?:string[],"essayTip":string,"background":string}}',
   '  match: {"mode":"match","format":"perspectives","prompt":string,"material"?:string,"lefts":[{"id":string,"text":string}]（3〜4件）,"rights":[{"id":string,"text":string}]（3〜4件・leftsと同数）,"answer":{leftId:rightId}（全単射）,"explanation":{"correct":string,"pitfalls"?:string[],"essayTip":string,"background":string}}',
   '  relation: {"mode":"relation","format":"relation_sort","prompt":string,"material"?:string,"nodes":[{"id":string,"text":string}]（2〜4件）,"edges":[{"id":string,"from":nodeId,"to":nodeId,"options":[関係ラベルstring]（2〜4件）,"answer":string}]（2〜3件）,"explanation":{"correct":string,"pitfalls"?:string[],"essayTip":string,"background":string}}',
-  "- ID制約: 同じリスト内でidを重複させない。orderのanswerOrderは全itemIdの順列。classifyは全itemIdを割り当て、3グループすべてを1件以上使う。matchのanswerは全leftIdから全rightIdへの全単射。relationのfrom/toはnodesのidを参照し自己ループにせず、optionsは重複禁止でanswerはoptionsのいずれかと一致させる。",
+  "- ID制約: 同じリスト内でidを重複させない。orderのanswerOrderは全itemIdの順列。classifyはgroupsを事実・意見・推測の固定3グループとし、全itemIdをfact/opinion/inferenceのいずれかに割り当てる（使われないグループがあってもよい）。matchのanswerは全leftIdから全rightIdへの全単射。relationのfrom/toはnodesのidを参照し自己ループにせず、optionsは重複禁止でanswerはoptionsのいずれかと一致させる。",
 ].join("\n");
 
 /** 別記事への転用問題1問を生成するmessages配列を作る。 */
