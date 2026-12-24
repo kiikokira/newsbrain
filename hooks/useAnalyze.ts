@@ -8,13 +8,18 @@
  * analyzeAndSaveで分析→保存（公開日/分析日/保存日時を分離）を一括する。
  */
 import { useCallback, useRef, useState } from "react";
-import type { Overview, QuizEssay } from "../lib/schemas";
-import { QuizEssaySchema } from "../lib/schemas";
+import type { ObjectiveQuizSet, Overview } from "../lib/schemas";
+import { ObjectiveQuizSetSchema } from "../lib/schemas";
+import { skillForFormat } from "../lib/objective-quiz";
+import { formatCorrectAnswer } from "../lib/objective-grading";
+import { QUIZ_SOURCE_LIMIT, buildQuizSourceText } from "../lib/quiz-source";
 import { db, type EdgeEntry, type LearnEvent, type QuizEntry } from "../lib/db";
 import { CANDIDATE_THRESHOLD } from "../lib/graph";
 import { buildExcerpts, dedupeKey } from "../lib/cache";
 import { isHierarchicalInput } from "../lib/chunk";
 import { saveArticle } from "../lib/repo/articles";
+
+export { QUIZ_SOURCE_LIMIT, buildQuizSourceText };
 
 export type AnalyzeStage = "要約" | "束ね" | "要点" | "背景" | "問題" | "完了";
 
@@ -143,16 +148,6 @@ function proposeRelationsFireAndForget(
 
 const INITIAL_PROGRESS: AnalyzeProgress = { stage: "要約", done: 0, total: 3 };
 
-/** 問題生成元の最終文（要約・要点・背景の結合）の上限。 */
-export const QUIZ_SOURCE_LIMIT = 3000;
-
-/** 最終文を作る: 要約＋要点＋背景を結合し上限で切る。サーバーはこの1回だけ呼ぶ。 */
-export function buildQuizSourceText(overview: Overview): string {
-  return [overview.summary, ...overview.points, overview.background]
-    .join("\n\n")
-    .slice(0, QUIZ_SOURCE_LIMIT);
-}
-
 function makeQuizId(articleId: string, index: number): string {
   const rand =
     typeof crypto !== "undefined" && "randomUUID" in crypto
@@ -162,10 +157,10 @@ function makeQuizId(articleId: string, index: number): string {
   return `quiz-${Date.now()}-${index}-${rand}`;
 }
 
-/** Essay検証済みデータをQuizEntry＋LearnEventに写す（1問1レコード・essay 3問のみ）。 */
+/** Objective検証済みデータをQuizEntry（ルート5問）＋LearnEventに写す。 */
 export function toQuizRecords(
   articleId: string,
-  quiz: QuizEssay,
+  quiz: ObjectiveQuizSet,
   now: Date = new Date(),
 ): { quizzes: QuizEntry[]; events: LearnEvent[] } {
   const dueAt = new Date(now.getTime() + 86_400_000).toISOString();
@@ -176,14 +171,13 @@ export function toQuizRecords(
     quizzes.push({
       id: quizId,
       articleId,
-      type: "essay",
-      question: q.question,
-      kind: q.kind,
-      axes: [...q.axes],
-      rubricHints: { ...q.rubricHints },
-      // essay問題自体に正解は無い。旧QuizEntry.answerは必須のため空文字で保持し、
-      // ルーブリックはkind/axes/rubricHints列に保存する（answerには入れない）。
-      answer: "",
+      type: "objective",
+      question: q.prompt,
+      answer: formatCorrectAnswer(q),
+      format: q.format,
+      mode: q.mode,
+      skill: skillForFormat(q.format),
+      payload: q,
     });
     events.push({
       id: `learn-${quizId}`,
@@ -197,16 +191,24 @@ export function toQuizRecords(
 }
 
 /**
- * 最終文で `/api/analyze/quiz` を1回呼び、QuizEssaySchema検証後に
+ * 抜粋＋最終文で `/api/analyze/quiz` を1回呼び、ObjectiveQuizSetSchema検証後に
  * db.quizzes＋db.learnEventsへ保存する。失敗時は投げる（呼び出し側で
  * 記事温存＋quizCount:0にする）。ブラウザからOllama直呼びはしない。
+ * 同一記事にobjectiveルートが既にあれば再取得せず件数を返す。
  */
 export async function fetchAndSaveQuizzes(
   articleId: string,
   overview: Overview,
-  opts?: { model?: string; signal?: AbortSignal },
+  opts?: { model?: string; signal?: AbortSignal; excerpts?: string[] },
 ): Promise<number> {
-  const source = buildQuizSourceText(overview);
+  const existing = (await db.quizzes.toArray()).filter(
+    (q) =>
+      q.articleId === articleId &&
+      q.type === "objective" &&
+      !q.parentQuizId,
+  );
+  if (existing.length > 0) return existing.length;
+  const source = buildQuizSourceText(overview, opts?.excerpts);
   if (source.trim() === "") throw new Error("確認できない");
   opts?.signal?.throwIfAborted();
   const model = opts?.model?.trim() ?? "";
@@ -227,7 +229,12 @@ export async function fetchAndSaveQuizzes(
         : "確認できない";
     throw new Error(message || "確認できない");
   }
-  const parsed = QuizEssaySchema.safeParse(data);
+  // 応答は { questions, fromCache }。問題セット部分だけを取り出して検証する。
+  const questions =
+    typeof data === "object" && data !== null && "questions" in data
+      ? (data as { questions: unknown }).questions
+      : undefined;
+  const parsed = ObjectiveQuizSetSchema.safeParse({ questions });
   if (!parsed.success) throw new Error("確認できない");
   const { quizzes, events } = toQuizRecords(articleId, parsed.data);
   if (quizzes.length === 0) return 0;
@@ -430,6 +437,7 @@ export function useAnalyze() {
         progress: { stage: "問題", done: baseTotal, total: quizTotal },
       }));
       try {
+        const excerpts = buildExcerpts(text);
         const record = await saveArticle({
           title,
           site: input.site,
@@ -437,7 +445,7 @@ export function useAnalyze() {
           publishedAt: input.publishedAt ?? null,
           analyzedAt,
           category: input.category,
-          excerpt: buildExcerpts(text),
+          excerpt: excerpts,
           excerptTotalChars: input.totalChars ?? flat.length,
           summary: r.overview.summary,
           points: [...r.overview.points],
@@ -449,26 +457,24 @@ export function useAnalyze() {
           analyzedAt,
         }));
         // 保存直後の問題自動生成は記事保存の後・関連提案の前。失敗しても記事は残す。
-        // 冪等方針: overviewがfromCache:true（同一ハッシュ＋同一モデルの再保存）は
-        // 既存の問題を再利用するため生成をスキップし、重複を作らない。
-        // 新規分析（fromCache:false）のときだけ生成する。
-        // 注意: キャッシュの存在自体ではなく、この分岐が重複生成を防ぐ。
+        // 記事保存のたびに呼び、overviewがfromCache:true（再分析キャッシュ）でも
+        // 新しい記事へ5問を付ける。同一記事にobjectiveルートが既にあれば
+        // fetchAndSaveQuizzes側が再取得せずその件数を返す（重複・再生成を防ぐ）。
         let quizCount = 0;
         let quizError: string | null = null;
-        if (!r.fromCache) {
-          try {
-            quizCount = await fetchAndSaveQuizzes(record.id, r.overview, {
-              model: input.model,
-              signal: saveController.signal,
-            });
-          } catch (e) {
-            if (e instanceof DOMException && e.name === "AbortError") {
-              // キャンセル時は記事を残し、問題なしで確定する（エラー表示しない）。
-              quizCount = 0;
-            } else {
-              quizError = "記事は保存しましたが、問題の生成に失敗しました";
-              quizCount = 0;
-            }
+        try {
+          quizCount = await fetchAndSaveQuizzes(record.id, r.overview, {
+            model: input.model,
+            signal: saveController.signal,
+            excerpts,
+          });
+        } catch (e) {
+          if (e instanceof DOMException && e.name === "AbortError") {
+            // キャンセル時は記事を残し、問題なしで確定する（エラー表示しない）。
+            quizCount = 0;
+          } else {
+            quizError = "記事は保存しましたが、問題の生成に失敗しました";
+            quizCount = 0;
           }
         }
         setState((s) => ({

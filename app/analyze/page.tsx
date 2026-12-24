@@ -296,7 +296,10 @@ export default function AnalyzePage() {
 
       {quizCount !== null && quizCount > 0 && (
         <p role="status" className="text-sm text-slate-600 dark:text-slate-300">
-          復習問題 {quizCount} 件を保存しました
+          短時間復習 5問を保存しました（目安3〜5分）{" "}
+          <Link href="/review" className="underline">
+            復習を始める
+          </Link>
         </p>
       )}
 

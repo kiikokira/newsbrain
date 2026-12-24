@@ -2,7 +2,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
-import { QuizEssaySchema } from "../lib/schemas";
+import { ObjectiveQuizSetSchema, type ObjectiveQuizSet } from "../lib/schemas";
+import { skillForFormat } from "../lib/objective-quiz";
+import { formatCorrectAnswer } from "../lib/objective-grading";
 import {
   QUIZ_SOURCE_LIMIT,
   buildQuizSourceText,
@@ -10,7 +12,11 @@ import {
   fetchAndSaveQuizzes,
   useAnalyze,
 } from "../hooks/useAnalyze";
-import { db } from "../lib/db";
+import {
+  QUIZ_SOURCE_LIMIT as SOURCE_LIMIT,
+  buildQuizSourceText as buildSourceText,
+} from "../lib/quiz-source";
+import { db, type LearnEvent, type QuizEntry } from "../lib/db";
 import { saveArticle } from "../lib/repo/articles";
 
 vi.mock("../lib/repo/articles", () => ({
@@ -26,41 +32,113 @@ const overview = {
   provenance: ["article", "general", "inferred"] as ("article" | "general" | "inferred")[],
 };
 
-const validQuizEssayPayload = {
+// Task 1 の正常fixture: key_point / cause_order / perspectives / data_reading / solution_compare
+// （形式重複なし、スキルは reading/structure/multi/data/solution の5種）。
+type Draft = Record<string, unknown>;
+
+const choiceQuestion = (format = "key_point"): Draft => ({
+  mode: "choice",
+  format,
+  prompt: "筆者の最も伝えたい主張はどれか。",
+  material: "本文の補足",
+  options: [
+    { id: "o1", text: "表面的なテーマ" },
+    { id: "o2", text: "筆者の本質的な主張" },
+    { id: "o3", text: "本文にない主張" },
+  ],
+  answerId: "o2",
+  explanation: {
+    correct: "本文で本質的な主張として述べられている。",
+    wrongChoices: [
+      { optionId: "o1", reason: "表面的なテーマにとどまっている。" },
+      { optionId: "o3", reason: "本文に根拠がない。" },
+    ],
+    essayTip: "主張とテーマを区別する。",
+    background: "背景知識。",
+  },
+});
+
+const dataReadingQuestion = (): Draft => ({
+  mode: "choice",
+  format: "data_reading",
+  prompt: "資料から確実に言えることはどれか。",
+  material: "売上は1000億円、前年比20%だった。",
+  options: [
+    { id: "o1", text: "売上は1000億円だった。" },
+    { id: "o2", text: "前年比20%で増加した。" },
+    { id: "o3", text: "来年も20%増加する。" },
+  ],
+  answerId: "o1",
+  explanation: {
+    correct: "資料に売上1000億円と記載されている。",
+    wrongChoices: [
+      { optionId: "o2", reason: "前年比20%は増加率ではなく別の比較である。" },
+      { optionId: "o3", reason: "来年の予測は資料にない。" },
+    ],
+    essayTip: "資料の記述と推測を区別する。",
+    background: "背景知識。",
+  },
+});
+
+const orderQuestion = (): Draft => ({
+  mode: "order",
+  format: "cause_order",
+  prompt: "原因から結果まで正しい順に並べよ。",
+  items: [
+    { id: "i1", text: "原因" },
+    { id: "i2", text: "発生過程" },
+    { id: "i3", text: "結果" },
+  ],
+  answerOrder: ["i1", "i2", "i3"],
+  explanation: {
+    correct: "原因→発生過程→結果の順である。",
+    pitfalls: ["結果を原因と取り違えない。"],
+    essayTip: "因果の順序を追う。",
+    background: "背景知識。",
+  },
+});
+
+const matchQuestion = (): Draft => ({
+  mode: "match",
+  format: "perspectives",
+  prompt: "立場と当てはまる考え方を対応させよ。",
+  lefts: [
+    { id: "l1", text: "政府" },
+    { id: "l2", text: "企業" },
+    { id: "l3", text: "住民" },
+  ],
+  rights: [
+    { id: "r1", text: "規制で安全を確保したい" },
+    { id: "r2", text: "収益と評判の両立を図りたい" },
+    { id: "r3", text: "生活環境への影響が心配だ" },
+  ],
+  answer: { l1: "r1", l2: "r2", l3: "r3" },
+  explanation: {
+    correct: "各立場の関心に沿って対応する。",
+    essayTip: "立場ごとの利害を整理する。",
+    background: "背景知識。",
+  },
+});
+
+const validObjectiveQuizSet = {
   questions: [
-    {
-      kind: "discovery",
-      question: "この記事の本質的な問題は何か、根拠とともに述べよ。",
-      axes: ["essence", "logic", "evidence"],
-      rubricHints: {
-        essence: "記事の本質を捉えているか",
-        logic: "主張と理由が対応しているか",
-        evidence: "記事の具体例を根拠にしているか",
-      },
-    },
-    {
-      kind: "analysis",
-      question: "この記事の出来事を多角的に分析し、異なる立場の見方を述べよ。",
-      axes: ["essence", "multi", "evidence"],
-      rubricHints: {
-        essence: "中心論点を外していないか",
-        multi: "複数視点から検討しているか",
-        evidence: "具体的な根拠があるか",
-      },
-    },
-    {
-      kind: "proposal",
-      question: "この記事の課題に対する解決策を具体的に提案せよ。",
-      axes: ["essence", "logic", "evidence", "solution"],
-      rubricHints: {
-        essence: "課題の本質に対応しているか",
-        logic: "提案の筋道が通っているか",
-        evidence: "根拠に基づく提案か",
-        solution: "実現可能性を検討しているか",
-      },
-    },
+    choiceQuestion("key_point"),
+    orderQuestion(),
+    matchQuestion(),
+    dataReadingQuestion(),
+    choiceQuestion("solution_compare"),
   ],
 };
+
+const objectiveSet: ObjectiveQuizSet = ObjectiveQuizSetSchema.parse(validObjectiveQuizSet);
+
+/** /api/analyze/quiz の実レスポンス形（questions + fromCache）。 */
+function quizResponse(fromCache = false): Response {
+  return new Response(
+    JSON.stringify({ questions: objectiveSet.questions, fromCache }),
+    { status: 200 },
+  );
+}
 
 /** Dexieトランザクションを素通しにする（IndexedDBなしでbulkPutモックを使うため）。 */
 function mockTransactionPassthrough(): void {
@@ -68,6 +146,27 @@ function mockTransactionPassthrough(): void {
     const fn = args[args.length - 1] as () => Promise<unknown>;
     return await fn();
   }) as never);
+}
+
+function makeObjectiveRoot(
+  id: string,
+  articleId: string,
+  index: number,
+  extra: Partial<QuizEntry> = {},
+): QuizEntry {
+  const q = objectiveSet.questions[index % objectiveSet.questions.length];
+  return {
+    id,
+    articleId,
+    type: "objective",
+    question: q.prompt,
+    answer: formatCorrectAnswer(q),
+    format: q.format,
+    mode: q.mode,
+    skill: skillForFormat(q.format),
+    payload: q,
+    ...extra,
+  };
 }
 
 type AnalyzeHook = ReturnType<typeof useAnalyze>;
@@ -103,62 +202,98 @@ async function mountAnalyzeHook(): Promise<MountedHook> {
   };
 }
 
-describe("quiz autosave shape", () => {
-  it("caps quiz source text at 3000 chars from final summary/points/background", () => {
-    expect(QUIZ_SOURCE_LIMIT).toBe(3000);
-    const text = buildQuizSourceText({
-      summary: "S",
-      points: ["P1", "P2"],
-      background: "B",
-      provenance: ["article", "general", "inferred"] as ("article" | "general" | "inferred")[],
-    });
-    expect(text).toContain("S");
-    expect(text).toContain("P1");
-    expect(text).toContain("B");
-    const long = buildQuizSourceText({
+describe("quiz source text", () => {
+  it("lib/quiz-source の定数と関数を再exportする", () => {
+    expect(SOURCE_LIMIT).toBe(4000);
+    expect(QUIZ_SOURCE_LIMIT).toBe(4000);
+    expect(buildQuizSourceText).toBe(buildSourceText);
+  });
+
+  it("抜粋を先頭に、要約・要点・背景を含めて4000字以内にする", () => {
+    const text = buildQuizSourceText(
+      {
+        summary: "要約S",
+        points: ["要点P1", "要点P2"],
+        background: "背景B",
+      },
+      ["抜粋E1", "抜粋E2"],
+    );
+    expect(text.startsWith("抜粋E1")).toBe(true);
+    expect(text.indexOf("抜粋E2")).toBeLessThan(text.indexOf("要約S"));
+    expect(text).toContain("要約S");
+    expect(text).toContain("要点P1");
+    expect(text).toContain("要点P2");
+    expect(text).toContain("背景B");
+    expect(text.length).toBeLessThanOrEqual(4000);
+  });
+
+  it("長文・長い抜粋でも4000字を超えず、抜粋は1500字まで", () => {
+    const long = buildQuizSourceText(
+      {
+        summary: "あ".repeat(2000),
+        points: ["い".repeat(2000)],
+        background: "う".repeat(2000),
+      },
+      ["え".repeat(3000)],
+    );
+    expect(long.length).toBeLessThanOrEqual(4000);
+    expect(long.slice(0, 1500)).toBe("え".repeat(1500));
+    expect(long.slice(1500, 1502)).toBe("\n\n");
+    expect(long).not.toContain("え".repeat(1501));
+    expect(long).toContain("あ".repeat(100));
+
+    const noExcerpt = buildQuizSourceText({
       summary: "あ".repeat(2000),
       points: ["い".repeat(2000)],
       background: "う".repeat(2000),
-      provenance: ["article", "general", "inferred"] as ("article" | "general" | "inferred")[],
     });
-    expect(long.length).toBeLessThanOrEqual(3000);
+    expect(noExcerpt.length).toBeLessThanOrEqual(4000);
+    expect(noExcerpt.startsWith("あ")).toBe(true);
   });
 
-  it("3000字超でも予算内に収まる", () => {
-    expect(
-      buildQuizSourceText({
-        summary: "a".repeat(2000),
-        points: ["b".repeat(2000)],
-        background: "c".repeat(2000),
-        provenance: ["article"],
-      } as never).length,
-    ).toBeLessThanOrEqual(3000);
+  it("空要素は除き、空の抜粋なら要約から始める", () => {
+    const text = buildQuizSourceText(
+      { summary: "S", points: ["", "P"], background: "" },
+      ["", "  "],
+    );
+    expect(text).toBe("S\n\nP");
   });
+});
 
-  it("essay 3問のみ保存し旧型を出さない", () => {
-    const parsed = QuizEssaySchema.safeParse(validQuizEssayPayload);
+describe("toQuizRecords", () => {
+  it("5件のobjectiveルートクイズと5件のlearnイベントを作る", () => {
+    const parsed = ObjectiveQuizSetSchema.safeParse(validObjectiveQuizSet);
     expect(parsed.success).toBe(true);
     if (!parsed.success) return;
     const before = Date.now();
     const { quizzes, events } = toQuizRecords("a1", parsed.data, new Date(before));
-    expect(quizzes).toHaveLength(3);
-    expect(quizzes.every((q) => q.type === "essay")).toBe(true);
-    const ids = new Set(quizzes.map((q) => q.id));
-    expect(ids.size).toBe(3);
+
+    expect(quizzes).toHaveLength(5);
+    expect(events).toHaveLength(5);
+    expect(quizzes.every((q) => q.type === "objective")).toBe(true);
+    expect(new Set(quizzes.map((q) => q.id)).size).toBe(5);
+    expect(quizzes.map((q) => q.format)).toEqual(
+      parsed.data.questions.map((q) => q.format),
+    );
+    expect(quizzes.map((q) => q.mode)).toEqual(
+      parsed.data.questions.map((q) => q.mode),
+    );
+
     for (const q of quizzes) {
       expect(q.articleId).toBe("a1");
       expect(q.id.startsWith("quiz-")).toBe(true);
+      expect(q.format).toBeDefined();
+      expect(q.mode).toBeDefined();
+      expect(q.payload).toBeDefined();
+      if (!q.payload) continue;
+      expect(q.skill).toBe(skillForFormat(q.payload.format));
+      expect(q.question).toBe(q.payload.prompt);
+      expect(q.answer).toBe(formatCorrectAnswer(q.payload));
+      expect(q.answer.length).toBeGreaterThan(0);
+      expect("parentQuizId" in q).toBe(false);
+      expect("origin" in q).toBe(false);
     }
-    const kinds = quizzes.map((q) => q.kind).sort();
-    expect(kinds).toEqual(["analysis", "discovery", "proposal"]);
-    for (const q of quizzes) {
-      expect(Array.isArray(q.axes)).toBe(true);
-      expect(q.axes!.length).toBeGreaterThanOrEqual(3);
-      expect(q.axes!.length).toBeLessThanOrEqual(4);
-      expect(typeof q.rubricHints).toBe("object");
-    }
-    const discovery = quizzes.find((q) => q.kind === "discovery");
-    expect(discovery?.axes).toEqual(["essence", "logic", "evidence"]);
+
     for (const e of events) {
       expect(e.id.startsWith("learn-")).toBe(true);
       expect(e.articleId).toBe("a1");
@@ -168,25 +303,30 @@ describe("quiz autosave shape", () => {
       expect(due - before).toBeGreaterThanOrEqual(23 * 3600 * 1000);
       expect(due - before).toBeLessThanOrEqual(25 * 3600 * 1000);
     }
-    // event id links to quiz id
     for (const q of quizzes) {
       expect(events.some((e) => e.id === `learn-${q.id}`)).toBe(true);
     }
   });
 
-  it("rejects fake quiz results (no fabrication)", () => {
-    expect(QuizEssaySchema.safeParse({}).success).toBe(false);
+  it("不正な問題セット（捏造・旧essay形式）は受け付けない", () => {
+    expect(ObjectiveQuizSetSchema.safeParse({}).success).toBe(false);
     expect(
-      QuizEssaySchema.safeParse({ questions: [validQuizEssayPayload.questions[0]] }).success,
+      ObjectiveQuizSetSchema.safeParse({
+        questions: validObjectiveQuizSet.questions.slice(0, 4),
+      }).success,
     ).toBe(false);
-    // 旧型(choice/truefalse/short)はessayとして受け付けない
     expect(
-      QuizEssaySchema.safeParse({
-        questions: [
-          { type: "choice", question: "Q", choices: ["A", "B"], answer: "A", explanation: "E" },
-          { type: "truefalse", question: "Q", answer: "○", explanation: "E" },
-          { type: "short", question: "Q", answer: "A", explanation: "E" },
-        ],
+      ObjectiveQuizSetSchema.safeParse({
+        questions: Array.from({ length: 5 }, () => ({
+          kind: "discovery",
+          question: "Q",
+          axes: ["essence", "logic", "evidence"],
+          rubricHints: {
+            essence: "a",
+            logic: "b",
+            evidence: "c",
+          },
+        })),
       }).success,
     ).toBe(false);
   });
@@ -196,51 +336,118 @@ describe("fetchAndSaveQuizzes", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     mockTransactionPassthrough();
+    vi.spyOn(db.quizzes, "toArray").mockResolvedValue([]);
   });
 
   afterEach(() => {
     vi.unstubAllGlobals();
   });
 
-  it("calls /api/analyze/quiz once and bulkPuts quizzes + learnEvents", async () => {
-    const fetchMock = vi.fn(async () =>
-      new Response(JSON.stringify(validQuizEssayPayload), { status: 200 }),
-    );
+  it("excerpts付きで/api/analyze/quizを1回呼び、5問を1トランザクションで保存する", async () => {
+    const fetchMock = vi.fn(async () => quizResponse());
     vi.stubGlobal("fetch", fetchMock);
     const quizPut = vi.spyOn(db.quizzes, "bulkPut").mockResolvedValue(undefined as never);
     const eventPut = vi.spyOn(db.learnEvents, "bulkPut").mockResolvedValue(undefined as never);
 
-    const count = await fetchAndSaveQuizzes("a1", overview as never, { model: "m" });
+    const count = await fetchAndSaveQuizzes("a1", overview as never, {
+      model: "m",
+      excerpts: ["抜粋"],
+    });
 
-    expect(count).toBe(3);
+    expect(count).toBe(5);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
     expect(url).toBe("/api/analyze/quiz");
     const body = JSON.parse(String(init.body)) as { text: string; model?: string };
     expect(typeof body.text).toBe("string");
-    expect(body.text.length).toBeLessThanOrEqual(3000);
+    expect(body.text.length).toBeLessThanOrEqual(4000);
+    expect(body.text.startsWith("抜粋")).toBe(true);
     expect(body.text).toContain("要約文");
     expect(body.model).toBe("m");
+
+    expect(db.transaction).toHaveBeenCalledTimes(1);
     expect(quizPut).toHaveBeenCalledTimes(1);
     expect(eventPut).toHaveBeenCalledTimes(1);
-    const savedQuizzes = quizPut.mock.calls[0][0] as unknown[];
-    expect(savedQuizzes).toHaveLength(3);
-    for (const q of savedQuizzes as { type: string }[]) {
-      expect(q.type).toBe("essay");
+    const savedQuizzes = quizPut.mock.calls[0][0] as unknown as QuizEntry[];
+    expect(savedQuizzes).toHaveLength(5);
+    expect(savedQuizzes.every((q) => q.type === "objective")).toBe(true);
+    expect(savedQuizzes.every((q) => q.articleId === "a1")).toBe(true);
+    expect(savedQuizzes.every((q) => q.parentQuizId === undefined)).toBe(true);
+    expect(savedQuizzes.every((q) => q.origin === undefined)).toBe(true);
+    for (const q of savedQuizzes) {
+      expect(q.payload).toBeDefined();
+      if (!q.payload) continue;
+      expect(q.question).toBe(q.payload.prompt);
+      expect(q.answer).toBe(formatCorrectAnswer(q.payload));
+      expect(q.skill).toBe(skillForFormat(q.payload.format));
     }
-    vi.unstubAllGlobals();
+    const savedEvents = eventPut.mock.calls[0][0] as unknown as LearnEvent[];
+    expect(savedEvents).toHaveLength(5);
+    expect(savedEvents.every((e) => e.id.startsWith("learn-"))).toBe(true);
+    expect(savedEvents.every((e) => e.kind === "quiz" && e.level === 1)).toBe(true);
   });
 
-  it("throws on quiz failure so caller can keep the article with quizCount:0", async () => {
+  it("API失敗時は書き込まずthrowする", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => new Response(JSON.stringify({ message: "確認できない" }), { status: 502 })),
     );
     const quizPut = vi.spyOn(db.quizzes, "bulkPut").mockResolvedValue(undefined as never);
-    await expect(fetchAndSaveQuizzes("a1", overview as never)).rejects.toThrow();
+    const eventPut = vi.spyOn(db.learnEvents, "bulkPut").mockResolvedValue(undefined as never);
+
+    await expect(
+      fetchAndSaveQuizzes("a1", overview as never, { excerpts: ["抜粋"] }),
+    ).rejects.toThrow();
+
     // 失敗時は問題だけ残さず記事温存のため書き込まない
+    expect(db.transaction).not.toHaveBeenCalled();
     expect(quizPut).not.toHaveBeenCalled();
-    vi.unstubAllGlobals();
+    expect(eventPut).not.toHaveBeenCalled();
+  });
+
+  it("不正な問題セット応答は書き込まずthrowする", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(JSON.stringify({ questions: objectiveSet.questions.slice(0, 4) }), {
+          status: 200,
+        }),
+      ),
+    );
+    const quizPut = vi.spyOn(db.quizzes, "bulkPut").mockResolvedValue(undefined as never);
+
+    await expect(fetchAndSaveQuizzes("a1", overview as never)).rejects.toThrow();
+    expect(quizPut).not.toHaveBeenCalled();
+  });
+
+  it("同一記事に既にobjectiveルートがあれば再取得せず件数を返す", async () => {
+    const roots = Array.from({ length: 5 }, (_, i) =>
+      makeObjectiveRoot(`q-root-${i}`, "a1", i),
+    );
+    vi.mocked(db.quizzes.toArray).mockResolvedValue([
+      ...roots,
+      // 転用問題（parentQuizIdあり）はルートに数えない
+      makeObjectiveRoot("q-transfer", "a1", 0, {
+        parentQuizId: "q-root-0",
+        origin: "transfer",
+      }),
+      // 別記事のルートも数えない
+      makeObjectiveRoot("q-other", "a2", 1),
+    ]);
+    const fetchMock = vi.fn(async () => quizResponse());
+    vi.stubGlobal("fetch", fetchMock);
+    const quizPut = vi.spyOn(db.quizzes, "bulkPut").mockResolvedValue(undefined as never);
+    const eventPut = vi.spyOn(db.learnEvents, "bulkPut").mockResolvedValue(undefined as never);
+
+    const count = await fetchAndSaveQuizzes("a1", overview as never, {
+      excerpts: ["抜粋"],
+    });
+
+    expect(count).toBe(5);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(db.transaction).not.toHaveBeenCalled();
+    expect(quizPut).not.toHaveBeenCalled();
+    expect(eventPut).not.toHaveBeenCalled();
   });
 });
 
@@ -250,6 +457,7 @@ describe("analyzeAndSave integration (article preservation)", () => {
   beforeEach(async () => {
     vi.restoreAllMocks();
     mockTransactionPassthrough();
+    vi.spyOn(db.quizzes, "toArray").mockResolvedValue([]);
     vi.spyOn(db.quizzes, "bulkPut").mockResolvedValue(undefined as never);
     vi.spyOn(db.learnEvents, "bulkPut").mockResolvedValue(undefined as never);
     // 関連提案のfire-and-forgetは空振りにする（IndexedDB実体なし）。
@@ -264,22 +472,24 @@ describe("analyzeAndSave integration (article preservation)", () => {
     vi.unstubAllGlobals();
   });
 
-  function stubOverviewAndQuiz(quizRes: Response): void {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: unknown) => {
-        const u = String(url);
-        if (u.includes("/api/analyze/overview")) {
-          return new Response(JSON.stringify({ ...overview, fromCache: false }), { status: 200 });
-        }
-        if (u.includes("/api/analyze/quiz")) return quizRes;
-        throw new Error(`unexpected fetch: ${u}`);
-      }),
-    );
+  function stubOverviewAndQuiz(
+    quizRes: () => Response,
+    overviewBody: Record<string, unknown> = { ...overview, fromCache: false },
+  ) {
+    const fetchMock = vi.fn(async (url: unknown, _init?: RequestInit) => {
+      const u = String(url);
+      if (u.includes("/api/analyze/overview")) {
+        return new Response(JSON.stringify(overviewBody), { status: 200 });
+      }
+      if (u.includes("/api/analyze/quiz")) return quizRes();
+      throw new Error(`unexpected fetch: ${u}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    return fetchMock;
   }
 
-  it("quiz-200 → quizCount 3 + article kept", async () => {
-    stubOverviewAndQuiz(new Response(JSON.stringify(validQuizEssayPayload), { status: 200 }));
+  it("quiz-200 → quizCount 5 + 記事保存を残す（抜粋は保存とクイズの両方に渡す）", async () => {
+    const fetchMock = stubOverviewAndQuiz(() => quizResponse());
     const quizPut = vi.mocked(db.quizzes.bulkPut);
     const eventPut = vi.mocked(db.learnEvents.bulkPut);
 
@@ -288,20 +498,37 @@ describe("analyzeAndSave integration (article preservation)", () => {
       result = await hook.current.analyzeAndSave({ text: "短いテスト記事本文である。" });
     });
 
-    expect(result).toMatchObject({ articleId: "a-test", quizCount: 3 });
+    expect(result).toMatchObject({ articleId: "a-test", quizCount: 5 });
     // 記事保存は残る
     expect(saveArticle).toHaveBeenCalledTimes(1);
     expect(quizPut).toHaveBeenCalledTimes(1);
     expect(eventPut).toHaveBeenCalledTimes(1);
-    expect(quizPut.mock.calls[0][0]).toHaveLength(3);
+    const savedQuizzes = quizPut.mock.calls[0][0] as unknown as QuizEntry[];
+    expect(savedQuizzes).toHaveLength(5);
+    expect(savedQuizzes.every((q) => q.type === "objective")).toBe(true);
+    expect(savedQuizzes.every((q) => q.articleId === "a-test")).toBe(true);
+    const savedEvents = eventPut.mock.calls[0][0] as unknown as LearnEvent[];
+    expect(savedEvents).toHaveLength(5);
     expect(hook.current.quizError).toBeNull();
     expect(hook.current.error).toBeNull();
     expect(hook.current.busy).toBe(false);
+
+    // buildExcerpts(text) の結果が記事保存とクイズのソースの両方に入る
+    const saveInput = vi.mocked(saveArticle).mock.calls[0][0];
+    expect(saveInput.excerpt?.length).toBeGreaterThan(0);
+    const quizCall = fetchMock.mock.calls.find(([u]) =>
+      String(u).includes("/api/analyze/quiz"),
+    );
+    expect(quizCall).toBeDefined();
+    const body = JSON.parse(String(quizCall![1]?.body)) as {
+      text: string;
+    };
+    expect(body.text.startsWith(saveInput.excerpt![0])).toBe(true);
   });
 
-  it("quiz-502 → quizCount 0 + article kept + quiz-specific error", async () => {
+  it("quiz-502 → quizCount 0 + 記事を残す + quiz専用エラー", async () => {
     stubOverviewAndQuiz(
-      new Response(JSON.stringify({ message: "確認できない" }), { status: 502 }),
+      () => new Response(JSON.stringify({ message: "確認できない" }), { status: 502 }),
     );
     const quizPut = vi.mocked(db.quizzes.bulkPut);
     const eventPut = vi.mocked(db.learnEvents.bulkPut);
@@ -322,14 +549,56 @@ describe("analyzeAndSave integration (article preservation)", () => {
     expect(hook.current.busy).toBe(false);
   });
 
-  it("same text resaved skips quiz regeneration (no duplication)", async () => {
+  it("fromCache:trueの概要でもquiz APIを呼び、同じ5問を新記事へ保存する", async () => {
+    const fetchMock = stubOverviewAndQuiz(() => quizResponse(true), {
+      ...overview,
+      fromCache: true,
+    });
+    const quizPut = vi.mocked(db.quizzes.bulkPut);
+    const eventPut = vi.mocked(db.learnEvents.bulkPut);
+
+    let result: {
+      articleId: string;
+      fromCache: boolean;
+      quizCount: number;
+    } | null = null;
+    await act(async () => {
+      result = await hook.current.analyzeAndSave({ text: "キャッシュ概要の記事本文である。" });
+    });
+
+    expect(result).toMatchObject({
+      articleId: "a-test",
+      fromCache: true,
+      quizCount: 5,
+    });
+    expect(saveArticle).toHaveBeenCalledTimes(1);
+    const quizCalls = fetchMock.mock.calls.filter(([u]) =>
+      String(u).includes("/api/analyze/quiz"),
+    );
+    expect(quizCalls).toHaveLength(1);
+    expect(quizPut).toHaveBeenCalledTimes(1);
+    const savedQuizzes = quizPut.mock.calls[0][0] as unknown as QuizEntry[];
+    expect(savedQuizzes).toHaveLength(5);
+    expect(savedQuizzes.every((q) => q.articleId === "a-test")).toBe(true);
+    expect(savedQuizzes.every((q) => q.type === "objective")).toBe(true);
+    expect(eventPut).toHaveBeenCalledTimes(1);
+    expect(eventPut.mock.calls[0][0]).toHaveLength(5);
+    expect(hook.current.quizError).toBeNull();
+    expect(hook.current.error).toBeNull();
+    expect(hook.current.busy).toBe(false);
+  });
+
+  it("同一本文の再保存でも新記事に5問を保存し、quiz APIを再度呼ぶ", async () => {
     const fetchMock = vi.fn(async (url: unknown) => {
       const u = String(url);
       if (u.includes("/api/analyze/overview")) {
-        return new Response(JSON.stringify({ ...overview, fromCache: false }), { status: 200 });
+        return new Response(JSON.stringify({ ...overview, fromCache: false }), {
+          status: 200,
+        });
       }
       if (u.includes("/api/analyze/quiz")) {
-        return new Response(JSON.stringify(validQuizEssayPayload), { status: 200 });
+        // サーバーの共有バンクから同じ5問が返る（AI再生成なし）
+        return quizResponse(true);
       }
       throw new Error(`unexpected fetch: ${u}`);
     });
@@ -337,9 +606,14 @@ describe("analyzeAndSave integration (article preservation)", () => {
     vi.mocked(saveArticle)
       .mockResolvedValueOnce({ id: "a-1" } as never)
       .mockResolvedValueOnce({ id: "a-2" } as never);
+    const quizPut = vi.mocked(db.quizzes.bulkPut);
 
     let first: { articleId: string; quizCount: number } | null = null;
-    let second: { articleId: string; quizCount: number } | null = null;
+    let second: {
+      articleId: string;
+      fromCache: boolean;
+      quizCount: number;
+    } | null = null;
     await act(async () => {
       first = await hook.current.analyzeAndSave({ text: "同一本文の再保存テスト。" });
     });
@@ -347,14 +621,48 @@ describe("analyzeAndSave integration (article preservation)", () => {
       second = await hook.current.analyzeAndSave({ text: "同一本文の再保存テスト。" });
     });
 
-    expect(first).toMatchObject({ articleId: "a-1", quizCount: 3 });
-    // 2回目はfromCacheのため生成を呼ばず重複を作らない
-    expect(second).toMatchObject({ articleId: "a-2", quizCount: 0 });
+    expect(first).toMatchObject({ articleId: "a-1", quizCount: 5 });
+    expect(second).toMatchObject({
+      articleId: "a-2",
+      fromCache: true,
+      quizCount: 5,
+    });
     const quizCalls = fetchMock.mock.calls.filter(([u]) =>
       String(u).includes("/api/analyze/quiz"),
     );
-    expect(quizCalls).toHaveLength(1);
+    expect(quizCalls).toHaveLength(2);
     expect(saveArticle).toHaveBeenCalledTimes(2);
+    expect(quizPut).toHaveBeenCalledTimes(2);
+    const secondSaved = quizPut.mock.calls[1][0] as unknown as QuizEntry[];
+    expect(secondSaved).toHaveLength(5);
+    expect(secondSaved.every((q) => q.articleId === "a-2")).toBe(true);
+    expect(hook.current.busy).toBe(false);
+    expect(hook.current.error).toBeNull();
+    expect(hook.current.quizError).toBeNull();
+  });
+
+  it("保存された記事に既にobjectiveルートがあればクイズAPIを再取得しない", async () => {
+    vi.mocked(db.quizzes.toArray).mockResolvedValue(
+      Array.from({ length: 5 }, (_, i) => makeObjectiveRoot(`q-existing-${i}`, "a-test", i)),
+    );
+    const fetchMock = stubOverviewAndQuiz(() => {
+      throw new Error("should not fetch quiz");
+    });
+    const quizPut = vi.mocked(db.quizzes.bulkPut);
+
+    let result: { articleId: string; quizCount: number } | null = null;
+    await act(async () => {
+      result = await hook.current.analyzeAndSave({ text: "既存問題がある記事の再保存。" });
+    });
+
+    expect(result).toMatchObject({ articleId: "a-test", quizCount: 5 });
+    const quizCalls = fetchMock.mock.calls.filter(([u]) =>
+      String(u).includes("/api/analyze/quiz"),
+    );
+    expect(quizCalls).toHaveLength(0);
+    expect(quizPut).not.toHaveBeenCalled();
+    expect(saveArticle).toHaveBeenCalledTimes(1);
+    expect(hook.current.quizError).toBeNull();
     expect(hook.current.busy).toBe(false);
   });
 });
