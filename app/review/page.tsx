@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   db,
   type AttemptEntry,
@@ -50,14 +50,27 @@ import {
   attemptsForRoot,
   rootQuizzes,
 } from "../../lib/review-queue";
+import {
+  resolveReviewQuiz,
+  TRANSFER_FALLBACK_REASON,
+} from "../../lib/review-transfer-client";
 
 interface ArticleLite {
   id: string;
   title: string;
+  savedAt: string;
   category?: string;
   excerpt: string[];
   summary?: string;
   points?: string[];
+}
+
+interface ResolvedReviewDisplay {
+  key: string;
+  rootId: string;
+  quiz: QuizEntry;
+  usedTransfer: boolean;
+  fallbackReason: string | null;
 }
 
 interface OldGradeResult {
@@ -186,6 +199,9 @@ export default function ReviewPage() {
   const [grading, setGrading] = useState<Record<string, boolean>>({});
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<string | null>(null);
+  const [resolvedDisplay, setResolvedDisplay] =
+    useState<ResolvedReviewDisplay | null>(null);
+  const resolvingRef = useRef<string | null>(null);
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -204,6 +220,7 @@ export default function ReviewPage() {
         arts.map((a) => ({
           id: a.id,
           title: a.title,
+          savedAt: a.savedAt,
           category: a.category,
           excerpt: a.excerpt ?? [],
           summary: a.summary,
@@ -312,24 +329,113 @@ export default function ReviewPage() {
   const currentEvent = current?.event ?? null;
   const currentDue = current?.due ?? false;
   const currentResult = currentQuiz ? results[currentQuiz.id] : undefined;
-  const currentObjectivePayload = currentQuiz
-    ? objectivePayload(currentQuiz)
+  const currentIsObjective = currentQuiz
+    ? objectivePayload(currentQuiz) !== null
+    : false;
+  const sessionPosition = session
+    ? session.firstIndex < session.order.length
+      ? `first:${session.firstIndex}`
+      : `second:${session.secondIndex}`
+    : null;
+  const resolutionKey =
+    currentId && sessionPosition ? `${currentId}@${sessionPosition}` : null;
+
+  useEffect(() => {
+    if (loading || !currentQuiz || !resolutionKey || !currentIsObjective) {
+      resolvingRef.current = null;
+      setResolvedDisplay(null);
+      return;
+    }
+    if (resolvedDisplay?.key === resolutionKey) return;
+    if (resolvingRef.current === resolutionKey) return;
+    resolvingRef.current = resolutionKey;
+    let cancelled = false;
+    void resolveReviewQuiz(currentQuiz, {
+      quizzes,
+      attempts,
+      articles,
+    })
+      .then((result) => {
+        if (cancelled) return;
+        resolvingRef.current = null;
+        setResolvedDisplay({
+          key: resolutionKey,
+          rootId: currentQuiz.id,
+          quiz: result.quiz,
+          usedTransfer: result.usedTransfer,
+          fallbackReason: result.fallbackReason,
+        });
+        setNotice(result.fallbackReason);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        resolvingRef.current = null;
+        setResolvedDisplay({
+          key: resolutionKey,
+          rootId: currentQuiz.id,
+          quiz: currentQuiz,
+          usedTransfer: false,
+          fallbackReason: TRANSFER_FALLBACK_REASON,
+        });
+        setNotice(TRANSFER_FALLBACK_REASON);
+      });
+    return () => {
+      cancelled = true;
+      if (resolvingRef.current === resolutionKey) resolvingRef.current = null;
+    };
+  }, [
+    loading,
+    currentQuiz,
+    currentIsObjective,
+    resolutionKey,
+    quizzes,
+    attempts,
+    articles,
+    resolvedDisplay?.key,
+  ]);
+
+  const displayResolution =
+    resolvedDisplay &&
+    resolutionKey &&
+    resolvedDisplay.key === resolutionKey &&
+    resolvedDisplay.rootId === currentQuiz?.id
+      ? resolvedDisplay
+      : null;
+  const resolving = Boolean(
+    currentQuiz && currentIsObjective && resolutionKey && !displayResolution,
+  );
+  const displayQuiz = currentQuiz
+    ? currentIsObjective
+      ? (displayResolution?.quiz ?? currentQuiz)
+      : currentQuiz
+    : null;
+  const displayObjectivePayload = displayQuiz
+    ? objectivePayload(displayQuiz)
     : null;
   const currentObjectiveResponse = currentQuiz
     ? (objectiveResponses[currentQuiz.id] ?? null)
     : null;
-  const objectiveComplete = currentObjectivePayload
+  const objectiveComplete = displayObjectivePayload
     ? isObjectiveResponseComplete(
-        currentObjectivePayload,
+        displayObjectivePayload,
         currentObjectiveResponse,
       )
     : true;
-  const currentObjectiveSkill = currentQuiz
-    ? objectiveSkill(currentQuiz, currentObjectivePayload)
+  const currentObjectiveSkill = displayQuiz
+    ? objectiveSkill(displayQuiz, displayObjectivePayload)
     : "";
   const currentArticle = currentQuiz
     ? (articleById.get(currentQuiz.articleId) ?? null)
     : null;
+  const displayArticle = displayQuiz
+    ? (articleById.get(displayQuiz.articleId) ?? null)
+    : null;
+  const isChildDisplay = Boolean(
+    displayResolution?.usedTransfer &&
+      displayQuiz &&
+      currentQuiz &&
+      displayQuiz.id !== currentQuiz.id,
+  );
   const progressPercent =
     progress && progress.total > 0
       ? Math.round((progress.answered / progress.total) * 100)
@@ -576,23 +682,18 @@ async function saveKnowledgeForArticle(
   }
 
   async function handleObjectiveAnswer(
-    quiz: QuizEntry,
-    payload: ObjectiveQuiz,
+    rootQuiz: QuizEntry,
+    displayQuiz: QuizEntry & { type: "objective"; payload: ObjectiveQuiz },
     response: ObjectiveResponse,
   ) {
-    setGrading((prev) => ({ ...prev, [quiz.id]: true }));
+    setGrading((prev) => ({ ...prev, [rootQuiz.id]: true }));
     setNotice(null);
     try {
-      const currentLevel = eventByQuizId.get(quiz.id)?.level ?? 1;
-      const displayQuiz = {
-        ...quiz,
-        type: "objective" as const,
-        payload,
-      };
+      const currentLevel = eventByQuizId.get(rootQuiz.id)?.level ?? 1;
       const { attempt, event, correct, correctAnswer, nextDueAt } =
         createObjectiveAttempt({
-          rootQuizId: quiz.id,
-          rootArticleId: quiz.articleId,
+          rootQuizId: rootQuiz.id,
+          rootArticleId: rootQuiz.articleId,
           displayQuiz,
           response,
           currentLevel,
@@ -608,10 +709,10 @@ async function saveKnowledgeForArticle(
       });
       setResults((prev) => ({
         ...prev,
-        [quiz.id]: {
+        [rootQuiz.id]: {
           kind: "objective",
           displayQuiz,
-          payload,
+          payload: displayQuiz.payload,
           response,
           correct,
           correctAnswer,
@@ -626,19 +727,30 @@ async function saveKnowledgeForArticle(
     } catch {
       setNotice("採点できませんでした。もう一度お試しください。");
     } finally {
-      setGrading((prev) => ({ ...prev, [quiz.id]: false }));
+      setGrading((prev) => ({ ...prev, [rootQuiz.id]: false }));
     }
   }
 
   async function handleAnswer(quiz: QuizEntry) {
-    const payload = objectivePayload(quiz);
+    const shownQuiz = displayQuiz ?? quiz;
+    const payload = objectivePayload(shownQuiz);
     if (payload) {
+      if (resolving || shownQuiz.type !== "objective" || !shownQuiz.payload) {
+        return;
+      }
       const response = objectiveResponses[quiz.id] ?? null;
       if (!response || !isObjectiveResponseComplete(payload, response)) {
         setNotice("すべての項目に回答してください。");
         return;
       }
-      await handleObjectiveAnswer(quiz, payload, response);
+      await handleObjectiveAnswer(
+        quiz,
+        shownQuiz as QuizEntry & {
+          type: "objective";
+          payload: ObjectiveQuiz;
+        },
+        response,
+      );
       return;
     }
     const answer = (answers[quiz.id] ?? "").trim();
@@ -790,7 +902,7 @@ async function saveKnowledgeForArticle(
             </p>
           )}
         </div>
-      ) : !loading && session && !complete && current && progress && currentQuiz ? (
+      ) : !loading && session && !complete && current && progress && currentQuiz && displayQuiz ? (
         <>
           <div className="rounded-lg border border-slate-200 p-3 text-sm dark:border-slate-700">
             <p>
@@ -820,17 +932,24 @@ async function saveKnowledgeForArticle(
           >
                 <div className="flex flex-wrap items-center gap-2 text-xs">
                   <span className="rounded-full border border-slate-300 px-2 py-0.5 dark:border-slate-600">
-                    {currentQuiz.type === "objective"
+                    {displayQuiz.type === "objective"
                       ? formatLabel(
-                          currentQuiz.format ?? currentObjectivePayload?.format ?? "",
+                          displayQuiz.format ??
+                            displayObjectivePayload?.format ??
+                            "",
                         )
-                      : currentQuiz.type === "essay"
-                        ? essayKindLabel(currentQuiz.kind)
-                        : typeLabel(currentQuiz.type)}
+                      : displayQuiz.type === "essay"
+                        ? essayKindLabel(displayQuiz.kind)
+                        : typeLabel(displayQuiz.type)}
                   </span>
-                  {currentQuiz.type === "objective" && (
+                  {displayQuiz.type === "objective" && (
                     <span className="rounded-full border border-slate-300 px-2 py-0.5 dark:border-slate-600">
                       {skillLabel(currentObjectiveSkill)}
+                    </span>
+                  )}
+                  {isChildDisplay && (
+                    <span className="rounded-full bg-sky-100 px-2 py-0.5 text-sky-900 dark:bg-sky-900 dark:text-sky-100">
+                      別記事の類題
                     </span>
                   )}
                   {currentDue ? (
@@ -844,17 +963,33 @@ async function saveKnowledgeForArticle(
                       </span>
                     )
                   )}
-                  {currentArticle && (
-                    <span className="text-slate-500 dark:text-slate-400">
-                      {currentArticle.title}
-                    </span>
+                  {isChildDisplay ? (
+                    <>
+                      <span className="text-slate-500 dark:text-slate-400">
+                        出題記事: {displayArticle?.title ?? displayQuiz.articleId}
+                      </span>
+                      <span className="text-slate-500 dark:text-slate-400">
+                        元記事: {currentArticle?.title ?? currentQuiz.articleId}
+                      </span>
+                    </>
+                  ) : (
+                    currentArticle && (
+                      <span className="text-slate-500 dark:text-slate-400">
+                        {currentArticle.title}
+                      </span>
+                    )
                   )}
                 </div>
-                <p className="mt-2 font-medium">{currentQuiz.question}</p>
-                {currentObjectivePayload ? (
+                {resolving && (
+                  <p className="mt-2 text-sm text-slate-500 dark:text-slate-400">
+                    類題を準備中…
+                  </p>
+                )}
+                <p className="mt-2 font-medium">{displayQuiz.question}</p>
+                {displayObjectivePayload ? (
                   <div className="mt-2">
                     <ObjectiveQuestion
-                      quiz={currentObjectivePayload}
+                      quiz={displayObjectivePayload}
                       value={currentObjectiveResponse}
                       onChange={(value) =>
                         setObjectiveResponses((prev) => ({
@@ -863,7 +998,9 @@ async function saveKnowledgeForArticle(
                         }))
                       }
                       disabled={
-                        grading[currentQuiz.id] === true || Boolean(currentResult)
+                        grading[currentQuiz.id] === true ||
+                        Boolean(currentResult) ||
+                        resolving
                       }
                     />
                   </div>
@@ -979,7 +1116,9 @@ async function saveKnowledgeForArticle(
                       type="button"
                       onClick={() => void handleAnswer(currentQuiz)}
                       disabled={
-                        grading[currentQuiz.id] === true || !objectiveComplete
+                        grading[currentQuiz.id] === true ||
+                        !objectiveComplete ||
+                        resolving
                       }
                       className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900"
                     >
