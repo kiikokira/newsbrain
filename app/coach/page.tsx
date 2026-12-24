@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { db } from "../../lib/db";
+import { attemptsForRoot, rootQuizzes } from "../../lib/review-queue";
 
 interface CoachStats {
   total: number;
@@ -49,9 +50,11 @@ export default function CoachPage() {
         return [quizId, e];
       }));
       let due = 0;
-      for (const quiz of quizzes) {
+      const quizById = new Map(quizzes.map((quiz) => [quiz.id, quiz] as const));
+      for (const quiz of rootQuizzes(quizzes)) {
         const ev = eventByQuizId.get(quiz.id);
-        const attempted = attempts.some((a) => a.quizId === quiz.id);
+        const attempted =
+          attemptsForRoot(quiz.id, attempts, quizById).length > 0;
         if (!ev || new Date(ev.dueAt).getTime() <= now || !attempted) due += 1;
       }
       const correct = attempts.filter((a) => a.correct).length;

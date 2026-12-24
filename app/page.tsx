@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { db, type AttemptEntry } from "../lib/db";
 import { countByCategory, todayPicks } from "../lib/retrieve";
+import { attemptsForRoot, rootQuizzes } from "../lib/review-queue";
 import type { Article } from "../lib/validate";
 
 function formatDate(iso: string): string {
@@ -43,9 +44,11 @@ export default function HomePage() {
           }),
         );
         let dueCount = 0;
-        for (const quiz of quizzes) {
+        const quizById = new Map(quizzes.map((quiz) => [quiz.id, quiz] as const));
+        for (const quiz of rootQuizzes(quizzes)) {
           const ev = eventByQuizId.get(quiz.id);
-          const attempted = attempts.some((a) => a.quizId === quiz.id);
+          const attempted =
+            attemptsForRoot(quiz.id, attempts, quizById).length > 0;
           if (!ev || new Date(ev.dueAt).getTime() <= now || !attempted) {
             dueCount += 1;
           }

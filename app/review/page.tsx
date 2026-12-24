@@ -30,8 +30,26 @@ import {
 import {
   ESSAY_KINDS,
   KnowledgeSchema,
+  ObjectiveQuizSchema,
   type EssayKind,
+  type ObjectiveQuiz,
 } from "../../lib/schemas";
+import ObjectiveQuestion from "../../components/ObjectiveQuestion";
+import ObjectiveFeedback from "../../components/ObjectiveFeedback";
+import {
+  isObjectiveResponseComplete,
+  type ObjectiveResponse,
+} from "../../lib/objective-grading";
+import {
+  formatLabel,
+  skillForFormat,
+  skillLabel,
+} from "../../lib/objective-quiz";
+import { createObjectiveAttempt } from "../../lib/objective-attempts";
+import {
+  attemptsForRoot,
+  rootQuizzes,
+} from "../../lib/review-queue";
 
 interface ArticleLite {
   id: string;
@@ -75,7 +93,29 @@ interface EssayGradeResult {
   nextDueAt: string;
 }
 
-type GradeResult = OldGradeResult | EssayGradeResult;
+interface ObjectiveGradeResult {
+  kind: "objective";
+  displayQuiz: QuizEntry & { type: "objective"; payload: ObjectiveQuiz };
+  payload: ObjectiveQuiz;
+  response: ObjectiveResponse;
+  correct: boolean;
+  correctAnswer: string;
+  nextDueAt: string;
+}
+
+type GradeResult = OldGradeResult | EssayGradeResult | ObjectiveGradeResult;
+
+/** objectiveカードの構造化payloadを検証して返す（旧カードはnull）。 */
+function objectivePayload(quiz: QuizEntry): ObjectiveQuiz | null {
+  if (quiz.type !== "objective" || !quiz.payload) return null;
+  const parsed = ObjectiveQuizSchema.safeParse(quiz.payload);
+  return parsed.success ? parsed.data : null;
+}
+
+function objectiveSkill(quiz: QuizEntry, payload: ObjectiveQuiz | null): string {
+  if (typeof quiz.skill === "string" && quiz.skill !== "") return quiz.skill;
+  return payload ? skillForFormat(payload.format) : "";
+}
 
 function makeId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
@@ -139,6 +179,9 @@ export default function ReviewPage() {
   const [events, setEvents] = useState<LearnEvent[]>([]);
   const [articles, setArticles] = useState<ArticleLite[]>([]);
   const [answers, setAnswers] = useState<Record<string, string>>({});
+  const [objectiveResponses, setObjectiveResponses] = useState<
+    Record<string, ObjectiveResponse | null>
+  >({});
   const [results, setResults] = useState<Record<string, GradeResult>>({});
   const [grading, setGrading] = useState<Record<string, boolean>>({});
   const [loading, setLoading] = useState(true);
@@ -184,6 +227,14 @@ export default function ReviewPage() {
     return map;
   }, [articles]);
 
+  const quizById = useMemo(() => {
+    const map = new Map<string, QuizEntry>();
+    for (const q of quizzes) map.set(q.id, q);
+    return map;
+  }, [quizzes]);
+
+  const roots = useMemo(() => rootQuizzes(quizzes), [quizzes]);
+
   const eventByQuizId = useMemo(() => {
     const map = new Map<string, LearnEvent>();
     for (const e of events) {
@@ -202,11 +253,10 @@ export default function ReviewPage() {
     const accuracy = accuracyExcludingHold(attempts);
     const now = Date.now();
     let due = 0;
-    for (const q of quizzes) {
+    for (const q of roots) {
       const ev = eventByQuizId.get(q.id);
-      if (!ev) {
-        due += 1;
-      } else if (new Date(ev.dueAt).getTime() <= now) {
+      const attempted = attemptsForRoot(q.id, attempts, quizById).length > 0;
+      if (!ev || new Date(ev.dueAt).getTime() <= now || !attempted) {
         due += 1;
       }
     }
@@ -229,18 +279,18 @@ export default function ReviewPage() {
       .sort((a, b) => a.rate - b.rate || b.total - a.total)
       .slice(0, 3);
     return { total, correct, accuracy, due, weak };
-  }, [attempts, quizzes, eventByQuizId, articleById]);
+  }, [attempts, roots, eventByQuizId, articleById, quizById]);
 
   const queue = useMemo(() => {
     const now = Date.now();
-    const withDue = quizzes.map((q) => {
+    const withDue = roots.map((q) => {
       const ev = eventByQuizId.get(q.id);
-      const attempted = attempts.some((a) => a.quizId === q.id);
+      const attempted = attemptsForRoot(q.id, attempts, quizById).length > 0;
       const due = !ev || new Date(ev.dueAt).getTime() <= now || !attempted;
       return { quiz: q, event: ev ?? null, due };
     });
     return withDue.sort((a, b) => Number(b.due) - Number(a.due));
-  }, [quizzes, eventByQuizId, attempts]);
+  }, [roots, eventByQuizId, attempts, quizById]);
 
   const dueIds = useMemo(
     () => buildDueIds(queue.map(({ quiz, due }) => ({ id: quiz.id, due }))),
@@ -262,6 +312,21 @@ export default function ReviewPage() {
   const currentEvent = current?.event ?? null;
   const currentDue = current?.due ?? false;
   const currentResult = currentQuiz ? results[currentQuiz.id] : undefined;
+  const currentObjectivePayload = currentQuiz
+    ? objectivePayload(currentQuiz)
+    : null;
+  const currentObjectiveResponse = currentQuiz
+    ? (objectiveResponses[currentQuiz.id] ?? null)
+    : null;
+  const objectiveComplete = currentObjectivePayload
+    ? isObjectiveResponseComplete(
+        currentObjectivePayload,
+        currentObjectiveResponse,
+      )
+    : true;
+  const currentObjectiveSkill = currentQuiz
+    ? objectiveSkill(currentQuiz, currentObjectivePayload)
+    : "";
   const currentArticle = currentQuiz
     ? (articleById.get(currentQuiz.articleId) ?? null)
     : null;
@@ -510,7 +575,72 @@ async function saveKnowledgeForArticle(
     }
   }
 
+  async function handleObjectiveAnswer(
+    quiz: QuizEntry,
+    payload: ObjectiveQuiz,
+    response: ObjectiveResponse,
+  ) {
+    setGrading((prev) => ({ ...prev, [quiz.id]: true }));
+    setNotice(null);
+    try {
+      const currentLevel = eventByQuizId.get(quiz.id)?.level ?? 1;
+      const displayQuiz = {
+        ...quiz,
+        type: "objective" as const,
+        payload,
+      };
+      const { attempt, event, correct, correctAnswer, nextDueAt } =
+        createObjectiveAttempt({
+          rootQuizId: quiz.id,
+          rootArticleId: quiz.articleId,
+          displayQuiz,
+          response,
+          currentLevel,
+        });
+      await db.transaction("rw", [db.attempts, db.learnEvents], async () => {
+        await db.attempts.put(attempt);
+        await db.learnEvents.put(event);
+      });
+      setAttempts((prev) => [...prev, attempt]);
+      setEvents((prev) => {
+        const rest = prev.filter((e) => e.id !== event.id);
+        return [...rest, event];
+      });
+      setResults((prev) => ({
+        ...prev,
+        [quiz.id]: {
+          kind: "objective",
+          displayQuiz,
+          payload,
+          response,
+          correct,
+          correctAnswer,
+          nextDueAt,
+        },
+      }));
+      setNotice(
+        correct
+          ? `正解です。次回は ${formatDate(nextDueAt)} に復習します。`
+          : `不正解です。間違いを復習に保存しました。次回は ${formatDate(nextDueAt)} に復習します。`,
+      );
+    } catch {
+      setNotice("採点できませんでした。もう一度お試しください。");
+    } finally {
+      setGrading((prev) => ({ ...prev, [quiz.id]: false }));
+    }
+  }
+
   async function handleAnswer(quiz: QuizEntry) {
+    const payload = objectivePayload(quiz);
+    if (payload) {
+      const response = objectiveResponses[quiz.id] ?? null;
+      if (!response || !isObjectiveResponseComplete(payload, response)) {
+        setNotice("すべての項目に回答してください。");
+        return;
+      }
+      await handleObjectiveAnswer(quiz, payload, response);
+      return;
+    }
     const answer = (answers[quiz.id] ?? "").trim();
     if (answer === "") {
       setNotice("解答を入力してください。");
@@ -635,7 +765,7 @@ async function saveKnowledgeForArticle(
         </div>
       )}
 
-      {!loading && quizzes.length === 0 ? (
+      {!loading && roots.length === 0 ? (
         <p className="text-sm text-slate-600 dark:text-slate-300">
           まだ復習カードがありません。分析画面で記事を分析し、理解度問題を保存してください。
         </p>
@@ -690,8 +820,19 @@ async function saveKnowledgeForArticle(
           >
                 <div className="flex flex-wrap items-center gap-2 text-xs">
                   <span className="rounded-full border border-slate-300 px-2 py-0.5 dark:border-slate-600">
-                    {currentQuiz.type === "essay" ? essayKindLabel(currentQuiz.kind) : typeLabel(currentQuiz.type)}
+                    {currentQuiz.type === "objective"
+                      ? formatLabel(
+                          currentQuiz.format ?? currentObjectivePayload?.format ?? "",
+                        )
+                      : currentQuiz.type === "essay"
+                        ? essayKindLabel(currentQuiz.kind)
+                        : typeLabel(currentQuiz.type)}
                   </span>
+                  {currentQuiz.type === "objective" && (
+                    <span className="rounded-full border border-slate-300 px-2 py-0.5 dark:border-slate-600">
+                      {skillLabel(currentObjectiveSkill)}
+                    </span>
+                  )}
                   {currentDue ? (
                     <span className="rounded-full bg-amber-100 px-2 py-0.5 text-amber-900 dark:bg-amber-900 dark:text-amber-100">
                       復習のタイミングです
@@ -710,7 +851,23 @@ async function saveKnowledgeForArticle(
                   )}
                 </div>
                 <p className="mt-2 font-medium">{currentQuiz.question}</p>
-                {currentQuiz.type === "essay" ? (
+                {currentObjectivePayload ? (
+                  <div className="mt-2">
+                    <ObjectiveQuestion
+                      quiz={currentObjectivePayload}
+                      value={currentObjectiveResponse}
+                      onChange={(value) =>
+                        setObjectiveResponses((prev) => ({
+                          ...prev,
+                          [currentQuiz.id]: value,
+                        }))
+                      }
+                      disabled={
+                        grading[currentQuiz.id] === true || Boolean(currentResult)
+                      }
+                    />
+                  </div>
+                ) : currentQuiz.type === "essay" ? (
                   <label className="mt-2 flex flex-col gap-1 text-sm">
                     <span>あなたの解答（2000字以内）</span>
                     <textarea
@@ -821,7 +978,9 @@ async function saveKnowledgeForArticle(
                     <button
                       type="button"
                       onClick={() => void handleAnswer(currentQuiz)}
-                      disabled={grading[currentQuiz.id] === true}
+                      disabled={
+                        grading[currentQuiz.id] === true || !objectiveComplete
+                      }
                       className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900"
                     >
                       {grading[currentQuiz.id] === true
@@ -915,6 +1074,14 @@ async function saveKnowledgeForArticle(
                       次回 {formatDate(currentResult.nextDueAt)}
                     </p>
                   </div>
+                )}
+                {currentResult && currentResult.kind === "objective" && (
+                  <ObjectiveFeedback
+                    quiz={currentResult.payload}
+                    correct={currentResult.correct}
+                    correctAnswer={currentResult.correctAnswer}
+                    nextDueAt={currentResult.nextDueAt}
+                  />
                 )}
                 {currentResult && (
                   <div className="mt-2">
