@@ -3,16 +3,18 @@
  * settingsストアは out-of-line キー（`''`）で Task 2 の生IndexedDB
  * （createObjectStore("settings")＋put(value, "ollama")）と互換にし、
  * ollama設定はキー "ollama"、他は分離キーで共存させる。
- * 既存v1（settingsのみ）からの移行のためスキーマ版は3とする。
+ * 既存v1（settingsのみ）からの移行のためスキーマ版は4とする。
  * v3: attempts に hold/total/max/confidence、essayKnowledge 新設。
+ * v4: quizzes に parentQuizId インデックス追加、objective問題の任意フィールド対応。
  * quizzes の kind/axes/rubricHints は旧カード互換のため全て任意。
  */
 import Dexie, { type Table } from "dexie";
 import { z } from "zod";
 import { ExportSchema, type Article, type Category } from "./validate";
+import type { ObjectiveQuiz } from "./schemas";
 
 export const DB_NAME = "newsbrain";
-export const DB_VERSION = 3;
+export const DB_VERSION = 4;
 
 /** 既定カテゴリ8種（設計書§5準拠）。 */
 export const DEFAULT_CATEGORIES = [
@@ -64,6 +66,18 @@ export interface QuizEntry {
   axes?: string[];
   /** essay問題の観点別ルーブリック。旧カードには無いため任意。 */
   rubricHints?: Record<string, string>;
+  /** objective問題の形式ID。旧カードには無いため任意。 */
+  format?: string;
+  /** objective問題の操作モード（choice/order/classify/match/relation）。旧カードには無いため任意。 */
+  mode?: string;
+  /** objective問題の小論文スキル。旧カードには無いため任意。 */
+  skill?: string;
+  /** objective問題の完全な構造化データ。旧カードには無いため任意。 */
+  payload?: ObjectiveQuiz;
+  /** 転用問題のとき、元のルート問題ID。旧カード・ルートには無いため任意。 */
+  parentQuizId?: string;
+  /** 転用問題の由来。ルートには付けない。 */
+  origin?: "transfer" | "reuse";
 }
 
 export interface AttemptEntry {
@@ -82,6 +96,8 @@ export interface AttemptEntry {
   max?: number;
   /** essay採点の自信度（high/medium/low）。旧レコードには無いため任意。 */
   confidence?: string;
+  /** objective試行のSRS管理単位であるルート問題ID。旧レコードには無いため任意。 */
+  rootQuizId?: string;
 }
 
 /** essay知識レコード（Task 7の知識APIが書き込む。D1表 `essay_knowledge` と同型）。 */
@@ -127,7 +143,7 @@ export class NewsbrainDB extends Dexie {
       terms: "id, articleId",
       nodes: "id, kind",
       edges: "id, fromId, toId",
-      quizzes: "id, articleId",
+      quizzes: "id, articleId, parentQuizId",
       attempts: "id, quizId, at",
       learnEvents: "id, articleId, dueAt",
       essayKnowledge: "id, articleId",

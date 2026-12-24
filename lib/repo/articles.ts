@@ -3,7 +3,7 @@
  * 将来Supabase等への差替を可能にする。
  * 全文は永続化しない（抜粋500字×3件＋要約のみ）。
  */
-import { db } from "../db";
+import { db, type LearnEvent, type QuizEntry } from "../db";
 import { ArticleSchema, type Article } from "../validate";
 
 export type ArticleSort = "newest" | "oldest" | "title";
@@ -93,12 +93,50 @@ export async function getArticle(id: string): Promise<Article | null> {
   return found ?? null;
 }
 
+/**
+ * 記事削除で消すクイズIDと学習イベントIDを返す（試行履歴は残す）。
+ * - 記事のルート問題（parentQuizIdなし）と、それにぶら下がる全子問題
+ * - 記事を出題元とする他ルートの子問題（ルートとそのイベントは残す）
+ * - イベントは削除対象ルートの `learn-<rootId>` のみ
+ */
+export function collectArticleDeletionTargets(
+  articleId: string,
+  quizzes: QuizEntry[],
+  events: LearnEvent[],
+): { quizIds: string[]; eventIds: string[] } {
+  const rootIds = new Set(
+    quizzes
+      .filter((q) => q.articleId === articleId && !q.parentQuizId)
+      .map((q) => q.id),
+  );
+  const quizIds = quizzes
+    .filter(
+      (q) =>
+        q.articleId === articleId ||
+        (q.parentQuizId !== undefined && rootIds.has(q.parentQuizId)),
+    )
+    .map((q) => q.id);
+  const rootEventIds = new Set([...rootIds].map((id) => `learn-${id}`));
+  const eventIds = events
+    .filter((e) => rootEventIds.has(e.id))
+    .map((e) => e.id);
+  return { quizIds, eventIds };
+}
+
 export async function deleteArticle(id: string): Promise<void> {
-  await db.transaction("rw", [db.articles, db.terms, db.quizzes], async () => {
-    await db.articles.delete(id);
-    await db.terms.where("articleId").equals(id).delete();
-    await db.quizzes.where("articleId").equals(id).delete();
-  });
+  await db.transaction(
+    "rw",
+    [db.articles, db.terms, db.quizzes, db.learnEvents],
+    async () => {
+      const quizzes = await db.quizzes.toArray();
+      const events = await db.learnEvents.toArray();
+      const { quizIds, eventIds } = collectArticleDeletionTargets(id, quizzes, events);
+      await db.articles.delete(id);
+      await db.terms.where("articleId").equals(id).delete();
+      if (quizIds.length > 0) await db.quizzes.bulkDelete(quizIds);
+      if (eventIds.length > 0) await db.learnEvents.bulkDelete(eventIds);
+    },
+  );
 }
 
 export async function updateMemo(id: string, memo: string): Promise<Article> {

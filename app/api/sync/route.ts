@@ -7,6 +7,7 @@ import { NextResponse } from "next/server";
 import { requireUserId } from "../../../lib/auth/server";
 import { getBinding } from "../../../lib/cloudflare/env";
 import type { AttemptEntry, EssayKnowledgeEntry, QuizEntry } from "../../../lib/db";
+import { ObjectiveQuizSchema, type ObjectiveQuiz } from "../../../lib/schemas";
 
 interface D1Stmt {
   bind: (...args: unknown[]) => { run: () => Promise<unknown>; first: <T = Record<string, unknown>>() => Promise<T | null>; all: <T = Record<string, unknown>>() => Promise<{ results: T[] }> };
@@ -38,8 +39,8 @@ export async function GET(request: Request) {
       q("SELECT id,article_id,term,level,explanation FROM terms WHERE user_id = ? OR user_id IS NULL LIMIT 5000"),
       q("SELECT id,kind,label,category FROM nodes WHERE user_id = ? OR user_id IS NULL LIMIT 5000"),
       q("SELECT id,from_id,to_id,type,reason,score FROM edges WHERE user_id = ? OR user_id IS NULL LIMIT 5000"),
-      q("SELECT id,article_id,type,question,choices_json,answer,kind,axes_json,rubric_json FROM quizzes WHERE user_id = ? OR user_id IS NULL LIMIT 5000"),
-      q("SELECT id,quiz_id,article_id,correct,score,reason,at,hold,total,max,confidence FROM attempts WHERE user_id = ? OR user_id IS NULL LIMIT 5000"),
+      q("SELECT id,article_id,type,question,choices_json,answer,kind,axes_json,rubric_json,format,mode,skill,parent_quiz_id,origin,payload_json FROM quizzes WHERE user_id = ? OR user_id IS NULL LIMIT 5000"),
+      q("SELECT id,quiz_id,article_id,correct,score,reason,at,hold,total,max,confidence,root_quiz_id FROM attempts WHERE user_id = ? OR user_id IS NULL LIMIT 5000"),
       q("SELECT id,article_id,kind,due_at,level FROM learn_events WHERE user_id = ? OR user_id IS NULL LIMIT 5000"),
       q("SELECT id,article_id,themes_json,problems_json,causes_json,fields_json,examples_json,solutions_json,transferable_json,fact_vs_inference,updated_at FROM essay_knowledge WHERE user_id = ? OR user_id IS NULL LIMIT 5000"),
       d1.prepare("SELECT name FROM categories LIMIT 100").bind().all<{ name: string }>(),
@@ -79,6 +80,14 @@ export async function GET(request: Request) {
 
 /** D1 quizzes行→クライアントQuizEntry（旧行は新キーを付けず旧形のまま）。 */
 export function mapQuizRow(r: Record<string, unknown>): QuizEntry {
+  const format = nonEmptyString(r.format);
+  const mode = nonEmptyString(r.mode);
+  const skill = nonEmptyString(r.skill);
+  const parentQuizId = nonEmptyString(r.parent_quiz_id);
+  const originRaw = nonEmptyString(r.origin);
+  const origin: QuizEntry["origin"] =
+    originRaw === "transfer" || originRaw === "reuse" ? originRaw : undefined;
+  const payload = parseObjectivePayload(r.payload_json);
   return {
     id: String(r.id ?? ""),
     articleId: String(r.article_id ?? ""),
@@ -89,11 +98,37 @@ export function mapQuizRow(r: Record<string, unknown>): QuizEntry {
     ...(typeof r.kind === "string" && r.kind !== "" ? { kind: r.kind } : {}),
     ...(r.axes_json ? { axes: safeJsonArray(r.axes_json) } : {}),
     ...(r.rubric_json ? { rubricHints: safeJsonRecord(r.rubric_json) } : {}),
+    ...(format ? { format } : {}),
+    ...(mode ? { mode } : {}),
+    ...(skill ? { skill } : {}),
+    ...(parentQuizId ? { parentQuizId } : {}),
+    ...(origin ? { origin } : {}),
+    ...(payload ? { payload } : {}),
   };
+}
+
+function nonEmptyString(v: unknown): string | undefined {
+  return typeof v === "string" && v !== "" ? v : undefined;
+}
+
+/** D1 payload_json→ObjectiveQuiz（JSON不正・スキーマ不一致は無視）。 */
+function parseObjectivePayload(v: unknown): ObjectiveQuiz | undefined {
+  if (v === null || v === undefined || v === "") return undefined;
+  let raw: unknown = v;
+  if (typeof v === "string") {
+    try {
+      raw = JSON.parse(v);
+    } catch {
+      return undefined;
+    }
+  }
+  const parsed = ObjectiveQuizSchema.safeParse(raw);
+  return parsed.success ? parsed.data : undefined;
 }
 
 /** D1 attempts行→クライアントAttemptEntry（旧行は新キーを付けず旧形のまま）。 */
 export function mapAttemptRow(r: Record<string, unknown>): AttemptEntry {
+  const rootQuizId = nonEmptyString(r.root_quiz_id);
   return {
     id: String(r.id ?? ""),
     quizId: String(r.quiz_id ?? ""),
@@ -106,6 +141,7 @@ export function mapAttemptRow(r: Record<string, unknown>): AttemptEntry {
     ...(r.total !== null && r.total !== undefined ? { total: Number(r.total) } : {}),
     ...(r.max !== null && r.max !== undefined ? { max: Number(r.max) } : {}),
     ...(typeof r.confidence === "string" && r.confidence !== "" ? { confidence: r.confidence } : {}),
+    ...(rootQuizId ? { rootQuizId } : {}),
   };
 }
 
@@ -177,6 +213,20 @@ function safeJsonObjects(v: unknown): Record<string, unknown>[] {
     .slice(0, 20);
 }
 
+/** payloadの1問上限（文字数）。超える場合は切り詰めず保存しない。 */
+const MAX_PAYLOAD_CHARS = 100_000;
+
+function payloadJsonParam(payload: unknown): string | null {
+  if (payload === undefined || payload === null) return null;
+  try {
+    const json = JSON.stringify(payload);
+    if (typeof json !== "string" || json.length > MAX_PAYLOAD_CHARS) return null;
+    return json;
+  } catch {
+    return null;
+  }
+}
+
 /** quizzes pushのbind値（SQLの列順と対応）。末尾はuser_id。 */
 export function quizPushParams(qz: Record<string, unknown>, userId: string): unknown[] {
   return [
@@ -189,6 +239,12 @@ export function quizPushParams(qz: Record<string, unknown>, userId: string): unk
     str(qz.kind, 50),
     qz.axes ? JSON.stringify(safeJsonArray(qz.axes)).slice(0, 2000) : null,
     qz.rubricHints && typeof qz.rubricHints === "object" ? JSON.stringify(safeJsonRecord(qz.rubricHints)).slice(0, 4000) : null,
+    str(qz.format, 50),
+    str(qz.mode, 20),
+    str(qz.skill, 20),
+    str(qz.parentQuizId, 200),
+    str(qz.origin, 20),
+    payloadJsonParam(qz.payload),
     userId,
   ];
 }
@@ -207,6 +263,7 @@ export function attemptPushParams(at: Record<string, unknown>, userId: string): 
     typeof at.total === "number" ? at.total : null,
     typeof at.max === "number" ? at.max : null,
     str(at.confidence, 20),
+    str(at.rootQuizId, 200),
     userId,
   ];
 }
@@ -293,12 +350,12 @@ export async function POST(request: Request) {
     for (const qz of quizzes as Record<string, unknown>[]) {
       const id = str(qz.id, 200);
       if (!id) continue;
-      await d1.prepare("INSERT OR REPLACE INTO quizzes (id,article_id,type,question,choices_json,answer,kind,axes_json,rubric_json,user_id) VALUES (?,?,?,?,?,?,?,?,?,?)").bind(...quizPushParams(qz, userId)).run();
+      await d1.prepare("INSERT OR REPLACE INTO quizzes (id,article_id,type,question,choices_json,answer,kind,axes_json,rubric_json,format,mode,skill,parent_quiz_id,origin,payload_json,user_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)").bind(...quizPushParams(qz, userId)).run();
     }
     for (const at of attempts as Record<string, unknown>[]) {
       const id = str(at.id, 200);
       if (!id) continue;
-      await d1.prepare("INSERT OR REPLACE INTO attempts (id,quiz_id,article_id,correct,score,reason,at,hold,total,max,confidence,user_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)").bind(...attemptPushParams(at, userId)).run();
+      await d1.prepare("INSERT OR REPLACE INTO attempts (id,quiz_id,article_id,correct,score,reason,at,hold,total,max,confidence,root_quiz_id,user_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)").bind(...attemptPushParams(at, userId)).run();
     }
     for (const le of learnEvents as Record<string, unknown>[]) {
       const id = str(le.id, 200);
