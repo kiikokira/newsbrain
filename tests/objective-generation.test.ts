@@ -210,6 +210,82 @@ describe("POST /api/analyze/quiz objective generation", () => {
     expect(mockedChat).toHaveBeenCalledTimes(1);
   });
 
+  it("AIの既知の表記揺れ（wrongChoicesのtext・orderのitem本文）を正規化して1回で成功する", async () => {
+    const drifted = clone(normalSet()) as { questions: Draft[] };
+    for (const q of drifted.questions) {
+      if (q.mode === "choice") {
+        q.explanation.wrongChoices = q.explanation.wrongChoices.map(
+          (w: Draft) => ({ optionId: w.optionId, text: w.reason }),
+        );
+      }
+      if (q.mode === "order") {
+        q.answerOrder = q.items.map((item: Draft) => item.text);
+      }
+    }
+    mockedChat.mockResolvedValue(JSON.stringify(drifted));
+
+    const res = await postQuiz({ text: SOURCE });
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      questions: ObjectiveQuiz[];
+      fromCache: boolean;
+    };
+    expect(body.fromCache).toBe(false);
+    expect(body.questions).toHaveLength(5);
+    expect(
+      ObjectiveQuizSetSchema.safeParse({ questions: body.questions }).success,
+    ).toBe(true);
+    expect(mockedChat).toHaveBeenCalledTimes(1);
+    const keyPoint = body.questions.find((q) => q.format === "key_point");
+    expect(keyPoint?.mode).toBe("choice");
+    if (keyPoint?.mode === "choice") {
+      expect(keyPoint.explanation.wrongChoices).toEqual([
+        { optionId: "o1", reason: "表面的なテーマにとどまっている。" },
+        { optionId: "o3", reason: "本文に根拠がない。" },
+      ]);
+    }
+    const order = body.questions.find((q) => q.mode === "order");
+    expect(order?.mode).toBe("order");
+    if (order?.mode === "order") {
+      expect(order.answerOrder).toEqual(["i1", "i2", "i3"]);
+    }
+  });
+
+  it("AIのorder数値インデックスとwrongChoicesマップを正規化して1回で成功する", async () => {
+    const drifted = clone(normalSet()) as { questions: Draft[] };
+    for (const q of drifted.questions) {
+      if (q.mode === "choice") {
+        q.explanation.wrongChoices = Object.fromEntries(
+          q.explanation.wrongChoices.map((w: Draft) => [w.optionId, w.reason]),
+        );
+      }
+      if (q.mode === "order") {
+        q.answerOrder = [2, 3, 1];
+      }
+    }
+    mockedChat.mockResolvedValue(JSON.stringify(drifted));
+
+    const res = await postQuiz({ text: SOURCE });
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      questions: ObjectiveQuiz[];
+      fromCache: boolean;
+    };
+    expect(body.fromCache).toBe(false);
+    expect(body.questions).toHaveLength(5);
+    expect(
+      ObjectiveQuizSetSchema.safeParse({ questions: body.questions }).success,
+    ).toBe(true);
+    expect(mockedChat).toHaveBeenCalledTimes(1);
+    const order = body.questions.find((q) => q.mode === "order");
+    expect(order?.mode).toBe("order");
+    if (order?.mode === "order") {
+      expect(order.answerOrder).toEqual(["i2", "i3", "i1"]);
+    }
+  });
+
   it("ソースは本文の先頭4000字に制限する", async () => {
     mockedChat.mockResolvedValue(JSON.stringify(normalSet()));
     const longText = SOURCE + "あ".repeat(4000) + "末尾は含めない";

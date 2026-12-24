@@ -33,6 +33,7 @@ import {
 } from "../../../../lib/objective-quiz";
 import { ObjectiveQuizSchema, type ObjectiveQuiz } from "../../../../lib/schemas";
 import { ungroundedNumbers } from "../../../../lib/objective-grounding";
+import { normalizeObjectiveQuestionInput } from "../../../../lib/quiz-normalize";
 import { getQuizBank, putQuizBank } from "../../../../lib/quiz-bank";
 
 export const OLLAMA_DOWN_MESSAGE =
@@ -150,7 +151,9 @@ function parseTransferPayload(
   if (typeof record.candidateId !== "string") return null;
   const chosen = input.candidates.find((c) => c.id === record.candidateId);
   if (!chosen) return null;
-  const parsed = ObjectiveQuizSchema.safeParse(record.question);
+  const parsed = ObjectiveQuizSchema.safeParse(
+    normalizeObjectiveQuestionInput(record.question),
+  );
   if (!parsed.success) return null;
   const question = parsed.data;
   if (question.format !== input.format) return null;

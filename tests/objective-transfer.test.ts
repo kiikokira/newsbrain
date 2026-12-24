@@ -20,6 +20,7 @@ import {
 
 const C1 = "天気は晴れだった。";
 const C2 = "売上は1000億円、前年比20%だった。";
+const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value));
 
 /** data_reading の検証を通る選択問題。数値は 1000 のみを含む。 */
 const dataReadingQuestion = (overrides: Partial<ObjectiveQuiz> = {}): ObjectiveQuiz =>
@@ -151,6 +152,30 @@ describe("POST /api/analyze/transfer", () => {
     expect(messages[1].content).toContain(C1);
     expect(messages[1].content).toContain(C2);
     expect(opts).toMatchObject({ maxTokens: 4096, kind: "quiz" });
+  });
+
+  it("AIのwrongChoicesのtext表記揺れを正規化し、1回で200を返す", async () => {
+    const drifted = clone(dataReadingQuestion()) as Record<string, any>;
+    drifted.explanation.wrongChoices = [
+      { optionId: "o2", text: "資料の1000億円と矛盾する。" },
+      { optionId: "o3", text: "資料の1000億円と矛盾する。" },
+    ];
+    mockedChat.mockResolvedValue(
+      JSON.stringify({ candidateId: "c2", question: drifted }),
+    );
+
+    const res = await postTransfer(validBody());
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      candidateId: string;
+      question: ObjectiveQuiz;
+      fromCache: boolean;
+    };
+    expect(body.candidateId).toBe("c2");
+    expect(body.fromCache).toBe(false);
+    expect(body.question).toEqual(dataReadingQuestion());
+    expect(mockedChat).toHaveBeenCalledTimes(1);
   });
 
   it("同じ入力の2回目はバンクから返しAIを呼ばない", async () => {

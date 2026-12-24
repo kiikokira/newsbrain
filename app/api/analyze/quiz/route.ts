@@ -33,6 +33,7 @@ import {
   type ObjectiveQuizSet,
 } from "../../../../lib/schemas";
 import { ungroundedNumbers } from "../../../../lib/objective-grounding";
+import { normalizeObjectiveQuizSetInput } from "../../../../lib/quiz-normalize";
 import { getQuizBank, putQuizBank } from "../../../../lib/quiz-bank";
 
 export const OLLAMA_DOWN_MESSAGE =
@@ -78,7 +79,7 @@ async function chatContent(
 
 /** スキーマと数値グラウンディングを満たす5問セットだけを返す。 */
 function parseObjectiveSet(raw: unknown, source: string): ObjectiveQuizSet | null {
-  const parsed = ObjectiveQuizSetSchema.safeParse(raw);
+  const parsed = ObjectiveQuizSetSchema.safeParse(normalizeObjectiveQuizSetInput(raw));
   if (!parsed.success) return null;
   for (const question of parsed.data.questions) {
     if (ungroundedNumbers(question, source).length > 0) return null;
