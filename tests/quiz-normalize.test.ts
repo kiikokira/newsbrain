@@ -164,6 +164,28 @@ describe("normalizeObjectiveQuestionInput wrongChoices", () => {
     ]);
   });
 
+  it("既知の別名以外の未知キーは残して厳密スキーマで拒否させる", () => {
+    const raw = choiceQuestion();
+    raw.explanation.wrongChoices = [
+      { optionId: "o1", text: "表面的なテーマにとどまっている。", unexpected: "x" },
+      { optionId: "o3", reason: "本文に根拠がない。", unexpected: "y" },
+    ];
+
+    const normalized = normalizeObjectiveQuestionInput(raw) as Draft;
+
+    expect(normalized.explanation.wrongChoices[0]).toMatchObject({
+      optionId: "o1",
+      reason: "表面的なテーマにとどまっている。",
+      unexpected: "x",
+    });
+    expect(normalized.explanation.wrongChoices[1]).toMatchObject({
+      optionId: "o3",
+      reason: "本文に根拠がない。",
+      unexpected: "y",
+    });
+    expect(ObjectiveQuizSchema.safeParse(normalized).success).toBe(false);
+  });
+
   it("optionId→理由のオブジェクトマップを配列へ変換する", () => {
     const raw = choiceQuestion();
     raw.explanation.wrongChoices = {
@@ -268,6 +290,51 @@ describe("normalizeObjectiveQuestionInput order answerOrder", () => {
       expect(normalized.answerOrder).toEqual(answerOrder);
       expect(ObjectiveQuizSchema.safeParse(normalized).success).toBe(false);
     }
+  });
+
+  it("IDと本文が交差して一意に特定できない値は変換せず拒否させる", () => {
+    const raw = orderQuestion();
+    raw.items = [
+      { id: "i1", text: "i2" },
+      { id: "i2", text: "i3" },
+      { id: "i3", text: "結果" },
+    ];
+    // 旧実装は "i2" をid、"i1"をid、"結果"を本文として ["i2","i1","i3"] に変換し
+    // 誤った順序をpermutationとして受理していた。
+    raw.answerOrder = ["i2", "i1", "結果"];
+
+    const normalized = normalizeObjectiveQuestionInput(raw) as Draft;
+
+    expect(normalized.answerOrder).toEqual(["i2", "i1", "結果"]);
+    expect(ObjectiveQuizSchema.safeParse(normalized).success).toBe(false);
+  });
+
+  it("オブジェクトのidとtextが別itemを指す場合は変換せず拒否させる", () => {
+    const raw = orderQuestion();
+    raw.answerOrder = [{ id: "i1", text: "結果" }, "i2", "結果"];
+
+    const normalized = normalizeObjectiveQuestionInput(raw) as Draft;
+
+    expect(normalized.answerOrder).toEqual([
+      { id: "i1", text: "結果" },
+      "i2",
+      "結果",
+    ]);
+    expect(ObjectiveQuizSchema.safeParse(normalized).success).toBe(false);
+  });
+
+  it("オブジェクトのidとtextが同一itemを指す場合は従来どおり変換する", () => {
+    const raw = orderQuestion();
+    raw.answerOrder = [
+      { id: "i1", text: "原因" },
+      { id: "i2", text: "発生過程" },
+      { id: "i3", text: "結果" },
+    ];
+
+    const normalized = normalizeObjectiveQuestionInput(raw) as Draft;
+
+    expect(normalized.answerOrder).toEqual(["i1", "i2", "i3"]);
+    expect(ObjectiveQuizSchema.safeParse(normalized).success).toBe(true);
   });
 
   it("重複するitem idや同じ本文のitemが曖昧な場合は変換しない", () => {

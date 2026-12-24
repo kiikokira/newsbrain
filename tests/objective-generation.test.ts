@@ -286,6 +286,29 @@ describe("POST /api/analyze/quiz objective generation", () => {
     }
   });
 
+  it("wrongChoicesの未知キーは正規化で消さず修復再試行の後502で拒否する", async () => {
+    const broken = clone(normalSet()) as { questions: Draft[] };
+    const choice = broken.questions.find((q) => q.mode === "choice");
+    expect(choice).toBeDefined();
+    if (choice) {
+      choice.explanation.wrongChoices[0] = {
+        ...choice.explanation.wrongChoices[0],
+        text: choice.explanation.wrongChoices[0].reason,
+        unexpected: "x",
+      };
+      delete choice.explanation.wrongChoices[0].reason;
+    }
+    mockedChat.mockResolvedValue(JSON.stringify(broken));
+
+    const res = await postQuiz({ text: SOURCE });
+
+    expect(res.status).toBe(502);
+    const body = (await res.json()) as { message?: string; questions?: unknown };
+    expect(body.questions).toBeUndefined();
+    expect(body.message).toBe(UNKNOWN_MESSAGE);
+    expect(mockedChat).toHaveBeenCalledTimes(2);
+  });
+
   it("ソースは本文の先頭4000字に制限する", async () => {
     mockedChat.mockResolvedValue(JSON.stringify(normalSet()));
     const longText = SOURCE + "あ".repeat(4000) + "末尾は含めない";

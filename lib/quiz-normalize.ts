@@ -27,6 +27,16 @@ function pickNonEmptyString(
   return null;
 }
 
+const WRONG_CHOICE_ALIAS_KEYS = new Set([
+  "optionId",
+  "id",
+  "option",
+  "reason",
+  "text",
+  "why",
+  "description",
+]);
+
 function normalizeWrongChoices(raw: unknown): unknown {
   if (Array.isArray(raw)) {
     let changed = false;
@@ -35,13 +45,26 @@ function normalizeWrongChoices(raw: unknown): unknown {
       const optionId = pickNonEmptyString(entry, ["optionId", "id", "option"]);
       const reason = pickNonEmptyString(entry, ["reason", "text", "why", "description"]);
       if (optionId === null || reason === null) return entry;
-      const canonical =
-        Object.keys(entry).length === 2 &&
-        entry.optionId === optionId &&
-        entry.reason === reason;
-      if (canonical) return entry;
+
+      const unknownKeys = Object.keys(entry).filter(
+        (key) => !WRONG_CHOICE_ALIAS_KEYS.has(key),
+      );
+      if (unknownKeys.length === 0) {
+        const canonical =
+          Object.keys(entry).length === 2 &&
+          entry.optionId === optionId &&
+          entry.reason === reason;
+        if (canonical) return entry;
+        changed = true;
+        return { optionId, reason };
+      }
+
       changed = true;
-      return { optionId, reason };
+      const normalizedEntry: UnknownRecord = { optionId, reason };
+      for (const key of unknownKeys) {
+        normalizedEntry[key] = entry[key];
+      }
+      return normalizedEntry;
     });
     return changed ? normalized : raw;
   }
@@ -89,17 +112,19 @@ function normalizeOrderAnswerOrder(question: UnknownRecord): unknown {
 
   const ids = items.map((item) => item.id);
   if (new Set(ids).size !== ids.length) return rawAnswerOrder;
-  const idSet = new Set(ids);
 
-  const textToIds = new Map<string, string[]>();
-  for (const item of items) {
-    const matches = textToIds.get(item.text) ?? [];
-    matches.push(item.id);
-    textToIds.set(item.text, matches);
-  }
-  const matchText = (text: string): string | null => {
-    const matches = textToIds.get(text);
-    return matches !== undefined && matches.length === 1 ? matches[0] : null;
+  const itemsById = new Map<string, number>();
+  const indicesByText = new Map<string, number[]>();
+  items.forEach((item, index) => {
+    itemsById.set(item.id, index);
+    const matches = indicesByText.get(item.text) ?? [];
+    matches.push(index);
+    indicesByText.set(item.text, matches);
+  });
+  const singleMatchId = (matched: Set<number>): string | null => {
+    if (matched.size !== 1) return null;
+    const index = matched.values().next().value;
+    return index === undefined ? null : items[index].id;
   };
 
   if (rawAnswerOrder.every((entry) => typeof entry === "number")) {
@@ -131,14 +156,24 @@ function normalizeOrderAnswerOrder(question: UnknownRecord): unknown {
     if (typeof entry === "string") {
       const trimmed = entry.trim();
       if (trimmed === "") return null;
-      if (idSet.has(trimmed)) return trimmed;
-      return matchText(trimmed);
+      const matched = new Set<number>();
+      const byId = itemsById.get(trimmed);
+      if (byId !== undefined) matched.add(byId);
+      for (const index of indicesByText.get(trimmed) ?? []) matched.add(index);
+      return singleMatchId(matched);
     }
     if (isPlainObject(entry)) {
-      const id = nonEmptyTrimmedString(entry.id);
-      if (id !== null && idSet.has(id)) return id;
-      const text = nonEmptyTrimmedString(entry.text);
-      if (text !== null) return matchText(text);
+      const matched = new Set<number>();
+      const idValue = nonEmptyTrimmedString(entry.id);
+      if (idValue !== null) {
+        const byId = itemsById.get(idValue);
+        if (byId !== undefined) matched.add(byId);
+      }
+      const textValue = nonEmptyTrimmedString(entry.text);
+      if (textValue !== null) {
+        for (const index of indicesByText.get(textValue) ?? []) matched.add(index);
+      }
+      return singleMatchId(matched);
     }
     return null;
   };

@@ -178,6 +178,31 @@ describe("POST /api/analyze/transfer", () => {
     expect(mockedChat).toHaveBeenCalledTimes(1);
   });
 
+  it("wrongChoicesの未知キーは正規化で消さず修復再試行の後502で拒否する", async () => {
+    const drifted = clone(dataReadingQuestion()) as Record<string, any>;
+    drifted.explanation.wrongChoices[0] = {
+      optionId: "o2",
+      text: "資料の1000億円と矛盾する。",
+      unexpected: "x",
+    };
+    mockedChat.mockResolvedValue(
+      JSON.stringify({ candidateId: "c2", question: drifted }),
+    );
+
+    const res = await postTransfer(validBody());
+
+    expect(res.status).toBe(502);
+    const body = (await res.json()) as {
+      message?: string;
+      question?: unknown;
+      candidateId?: unknown;
+    };
+    expect(body.question).toBeUndefined();
+    expect(body.candidateId).toBeUndefined();
+    expect(body.message).toBe(UNKNOWN_MESSAGE);
+    expect(mockedChat).toHaveBeenCalledTimes(2);
+  });
+
   it("同じ入力の2回目はバンクから返しAIを呼ばない", async () => {
     mockedChat.mockResolvedValue(
       JSON.stringify({ candidateId: "c2", question: dataReadingQuestion() }),
