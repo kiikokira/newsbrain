@@ -3,6 +3,7 @@
  * 概要分析は要約→要点→背景の3段階で順次実行する。
  * 事実/背景/推測ラベル必須、不明は「確認できない」、JSONのみ出力。
  */
+import type { ObjectiveQuizFormat } from "./objective-quiz";
 
 export const PROMPT_VERSION = "overview-v3";
 
@@ -140,6 +141,67 @@ export function buildQuizMessages(
     {
       role: "user",
       content: `【記事】\n${source}\n\n上記だけを根拠に、5問の客観問題セットをスキーマ通りのJSONだけで出力してください。`,
+    },
+  ];
+}
+
+export const QUIZ_TRANSFER_PROMPT_VERSION = "quiz-transfer-v1";
+
+export const QUIZ_TRANSFER_SYSTEM = [
+  BASE_RULES,
+  '出力スキーマ: {"candidateId":string,"question":{客観問題1問}}',
+  "- 候補は必ず1つだけ選び、複数の候補の内容を混ぜない。",
+  "- candidateId には選んだ候補のidをそのまま返す。候補一覧にないIDは返さない。",
+  "- 要求された形式(format)とmodeを守る。question.formatは要求形式と完全一致させ、modeは形式に対応する操作モードにする。",
+  "  choice: key_point / root_cause / data_reading / claim_evidence / solution_compare / summary_accuracy",
+  "  order: cause_order / classify: fact_opinion_inference / match: perspectives / relation: relation_sort",
+  "- 選んだ候補の記事にない事実・数値は出さない。data_reading では選んだ候補にある数値・統計・比較だけを使い、記事にない数値は書かない。",
+  "- 元問題文の単純コピーにしない。選んだ候補の内容に即した新しい1問にする。",
+  "- 問題は1問のみ。questions配列にはしない。",
+  "- 文字数上限: promptは160字以内、materialは300字以内、選択肢・項目・ノード・左右項目のtextは70字以内、idは20字以内。",
+  "- 解説(explanation)は全モード必須: correct（なぜ正解か160字以内）、essayTip（小論文で応用できる考え方120字以内）、background（関連する背景知識160字以内）。",
+  "- choice形式: optionsは2〜4択、answerIdはoptionsのいずれか。explanation.wrongChoicesは正解以外の全誤答肢について1件ずつ（optionIdと100字以内のreason）必須で、pitfallsは持たない。",
+  "- 非choice形式: explanation.wrongChoicesは持たない。必要に応じてpitfalls（間違いやすい点を最大3件・各100字以内）を任意で書く。",
+  "- 各modeのJSON形:",
+  '  choice: {"mode":"choice","format":string,"prompt":string,"material"?:string,"options":[{"id":string,"text":string}]（2〜4件）,"answerId":string,"explanation":{"correct":string,"wrongChoices":[{"optionId":string,"reason":string}],"essayTip":string,"background":string}}',
+  '  order: {"mode":"order","format":"cause_order","prompt":string,"material"?:string,"items":[{"id":string,"text":string}]（3〜5件）,"answerOrder":[itemId]（全itemIdの順列）,"explanation":{"correct":string,"pitfalls"?:string[],"essayTip":string,"background":string}}',
+  '  classify: {"mode":"classify","format":"fact_opinion_inference","prompt":string,"material"?:string,"groups":[{"id":"fact","label":"事実"},{"id":"opinion","label":"意見"},{"id":"inference","label":"推測"}],"items":[{"id":string,"text":string}]（3〜6件）,"answer":{itemId:"fact"|"opinion"|"inference"},"explanation":{"correct":string,"pitfalls"?:string[],"essayTip":string,"background":string}}',
+  '  match: {"mode":"match","format":"perspectives","prompt":string,"material"?:string,"lefts":[{"id":string,"text":string}]（3〜4件）,"rights":[{"id":string,"text":string}]（3〜4件・leftsと同数）,"answer":{leftId:rightId}（全単射）,"explanation":{"correct":string,"pitfalls"?:string[],"essayTip":string,"background":string}}',
+  '  relation: {"mode":"relation","format":"relation_sort","prompt":string,"material"?:string,"nodes":[{"id":string,"text":string}]（2〜4件）,"edges":[{"id":string,"from":nodeId,"to":nodeId,"options":[関係ラベルstring]（2〜4件）,"answer":string}]（2〜3件）,"explanation":{"correct":string,"pitfalls"?:string[],"essayTip":string,"background":string}}',
+  "- ID制約: 同じリスト内でidを重複させない。orderのanswerOrderは全itemIdの順列。classifyは全itemIdを割り当て、3グループすべてを1件以上使う。matchのanswerは全leftIdから全rightIdへの全単射。relationのfrom/toはnodesのidを参照し自己ループにせず、optionsは重複禁止でanswerはoptionsのいずれかと一致させる。",
+].join("\n");
+
+/** 別記事への転用問題1問を生成するmessages配列を作る。 */
+export function buildQuizTransferMessages(input: {
+  format: ObjectiveQuizFormat;
+  sourceQuestion: string;
+  candidates: { id: string; text: string }[];
+}): { role: string; content: string }[] {
+  const modeForFormat: Record<ObjectiveQuizFormat, string> = {
+    key_point: "choice",
+    cause_order: "order",
+    root_cause: "choice",
+    perspectives: "match",
+    data_reading: "choice",
+    claim_evidence: "choice",
+    solution_compare: "choice",
+    relation_sort: "relation",
+    summary_accuracy: "choice",
+    fact_opinion_inference: "classify",
+  };
+  const candidateText = input.candidates
+    .map((candidate) => `- ${candidate.id}:\n${candidate.text}`)
+    .join("\n\n");
+  return [
+    { role: "system", content: QUIZ_TRANSFER_SYSTEM },
+    {
+      role: "user",
+      content: [
+        `【要求形式】\n${input.format}（mode: ${modeForFormat[input.format]}）`,
+        `【元問題文】\n${input.sourceQuestion}`,
+        `【候補記事】\n${candidateText}`,
+        "上記の候補から1つだけ選び、その候補だけを根拠に、要求形式の客観問題を1問だけスキーマ通りのJSONで出力してください。",
+      ].join("\n\n"),
     },
   ];
 }
