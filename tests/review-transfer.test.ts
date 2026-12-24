@@ -544,6 +544,34 @@ describe("resolveReviewQuiz", () => {
     expect(result.fallbackReason).toBeNull();
   });
 
+  it("payload.formatを正とし、古いトップレベルformatが残っていてもpayload.formatでリクエストする", async () => {
+    const staleRoot = makeRoot("root-stale", "a-root", rootPayload, {
+      format: "key_point",
+    });
+    const staleAttempt = makeAttempt(
+      "att-wrong-stale",
+      staleRoot.id,
+      "2026-12-24T01:00:00.000Z",
+      { correct: false },
+    );
+    const fetchImpl = vi.fn(async () => okResponse("c2", transferQuestion));
+    const saveChild = vi.fn(async () => {});
+    const result = await resolveReviewQuiz(staleRoot, {
+      quizzes: [staleRoot],
+      attempts: [staleAttempt],
+      articles,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      saveChild,
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    const [, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
+    const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+    expect(body.format).toBe("data_reading");
+    expect(result.usedTransfer).toBe(true);
+    expect(result.quiz.format).toBe("data_reading");
+    expect(result.fallbackReason).toBeNull();
+  });
+
   it("candidateId=c1なら新しい記事のIDへ対応付ける", async () => {
     const fetchImpl = vi.fn(async () => okResponse("c1", transferQuestion));
     const saveChild = vi.fn(async () => {});

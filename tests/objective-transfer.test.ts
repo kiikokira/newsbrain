@@ -271,6 +271,8 @@ describe("POST /api/analyze/transfer", () => {
       validBody({ candidates: [{ id: "", text: "本文" }] }),
       validBody({ format: "invalid_format" }),
       validBody({ sourceQuestion: "   " }),
+      validBody({ sourceQuestion: "あ".repeat(401) }),
+      validBody({ candidates: [{ id: "c".repeat(65), text: C1 }] }),
       validBody({
         candidates: [
           { id: "c1", text: "a" },
@@ -291,5 +293,29 @@ describe("POST /api/analyze/transfer", () => {
       expect(res.status).toBe(400);
     }
     expect(mockedChat).not.toHaveBeenCalled();
+  });
+
+  it("上限ちょうどのsourceQuestion 400字・候補ID 64字は受け付ける", async () => {
+    const longQuestion = "問".repeat(400);
+    const longId = "c".repeat(64);
+    mockedChat.mockResolvedValue(
+      JSON.stringify({
+        candidateId: longId,
+        question: dataReadingQuestion(),
+      }),
+    );
+    const res = await postTransfer(
+      validBody({
+        sourceQuestion: longQuestion,
+        candidates: [{ id: longId, text: C2 }],
+      }),
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { candidateId: string };
+    expect(body.candidateId).toBe(longId);
+    expect(mockedChat).toHaveBeenCalledTimes(1);
+    const [messages] = mockedChat.mock.calls[0];
+    expect(messages[1].content).toContain(longQuestion);
+    expect(messages[1].content).toContain(longId);
   });
 });

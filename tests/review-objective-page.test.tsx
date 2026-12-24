@@ -462,4 +462,97 @@ describe("ReviewPage objective transfer integration", () => {
     ).toHaveLength(1);
     expect(quizStore.find((q) => q.parentQuizId === root.id)?.id).toBe(child?.id);
   });
+
+  it("解決中に依存が更新されても転用APIを二重呼び出しせず結果を表示する", async () => {
+    const root = objectiveQuiz("root-1", "a-root", rootPayload);
+    quizStore = [root];
+    attemptStore = [makeWrongAttempt(root.id, root.articleId)];
+    eventStore = [makeDueEvent(root.id, root.articleId)];
+    articleStore = [
+      makeArticle("a-root", "元記事タイトル", { summary: "元記事の要約" }),
+      makeArticle("a-other", "別記事タイトル", {
+        savedAt: "2026-12-19T00:00:00.000Z",
+        summary: "別記事の要約",
+      }),
+    ];
+    let resolveFirstQuizzes: ((qs: QuizEntry[]) => void) | null = null;
+    const firstQuizzes = new Promise<QuizEntry[]>((resolve) => {
+      resolveFirstQuizzes = resolve;
+    });
+    vi.mocked(db.quizzes.toArray).mockImplementationOnce(
+      (() => firstQuizzes) as never,
+    );
+    let resolveFetch: ((res: Response) => void) | null = null;
+    const fetchMock = vi.fn(
+      (_url: string, _init?: RequestInit) =>
+        new Promise<Response>((resolve) => {
+          resolveFetch = resolve;
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { container } = await mount(
+      React.createElement(
+        React.StrictMode,
+        null,
+        React.createElement(ReviewPage),
+      ),
+    );
+
+    await waitFor(
+      () =>
+        fetchMock.mock.calls.some(
+          (call) => call[0] === "/api/analyze/transfer",
+        ),
+      "転用API呼び出し",
+    );
+
+    // StrictModeの初回refresh遅延分が解決し、解決中にquizzes等の依存が更新される
+    await act(async () => {
+      resolveFirstQuizzes?.([...quizStore]);
+    });
+    await flush();
+
+    const transferCalls = () =>
+      fetchMock.mock.calls.filter(
+        (call) => call[0] === "/api/analyze/transfer",
+      );
+    expect(transferCalls()).toHaveLength(1);
+
+    await act(async () => {
+      resolveFetch?.(
+        new Response(
+          JSON.stringify({
+            candidateId: "c1",
+            question: otherPayload,
+            fromCache: false,
+          }),
+          { status: 200 },
+        ),
+      );
+    });
+
+    await waitFor(
+      () => hasBadge(container, "別記事の類題"),
+      "類題表示",
+    );
+    await flush();
+
+    expect(transferCalls()).toHaveLength(1);
+    expect(vi.mocked(db.quizzes.put)).toHaveBeenCalledTimes(1);
+    expect(quizStore.filter((q) => q.parentQuizId === root.id)).toHaveLength(1);
+  });
+
+  it("復習カードが無いときは5問の短答式問題を保存する案内を表示する", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const { container } = await mount(React.createElement(ReviewPage));
+    await waitFor(
+      () => (container.textContent ?? "").includes("まだ復習カードがありません"),
+      "空状態表示",
+    );
+    const text = container.textContent ?? "";
+    expect(text).toContain("5問の短答式問題を保存してください");
+    expect(text).not.toContain("理解度問題を保存してください");
+  });
 });

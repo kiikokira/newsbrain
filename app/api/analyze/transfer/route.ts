@@ -45,6 +45,8 @@ const NUM_PREDICT = 4096;
 const MAX_CANDIDATES = 3;
 const MAX_CANDIDATE_TEXT_CHARS = 1500;
 const MAX_TOTAL_CANDIDATE_CHARS = 4000;
+const MAX_SOURCE_QUESTION_CHARS = 400;
+const MAX_CANDIDATE_ID_CHARS = 64;
 
 interface CandidateInput {
   id: string;
@@ -102,8 +104,9 @@ function parseTransferInput(body: unknown): TransferInput | null {
   const record = body as Record<string, unknown>;
   if (!isObjectiveFormat(record.format)) return null;
   if (typeof record.sourceQuestion !== "string") return null;
-  const sourceQuestion = record.sourceQuestion;
-  if (sourceQuestion.trim() === "") return null;
+  const sourceQuestion = record.sourceQuestion.trim();
+  if (sourceQuestion === "") return null;
+  if (sourceQuestion.length > MAX_SOURCE_QUESTION_CHARS) return null;
   if (!Array.isArray(record.candidates)) return null;
   if (
     record.candidates.length < 1 ||
@@ -119,9 +122,10 @@ function parseTransferInput(body: unknown): TransferInput | null {
     if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
     const item = raw as Record<string, unknown>;
     if (typeof item.id !== "string" || typeof item.text !== "string") return null;
-    const id = item.id;
+    const id = item.id.trim();
     const text = item.text;
-    if (id.trim() === "" || text.trim() === "") return null;
+    if (id === "" || text.trim() === "") return null;
+    if (id.length > MAX_CANDIDATE_ID_CHARS) return null;
     if (seenIds.has(id)) return null;
     seenIds.add(id);
     if (text.length > MAX_CANDIDATE_TEXT_CHARS) return null;

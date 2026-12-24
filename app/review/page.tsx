@@ -202,6 +202,15 @@ export default function ReviewPage() {
   const [resolvedDisplay, setResolvedDisplay] =
     useState<ResolvedReviewDisplay | null>(null);
   const resolvingRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+  const activeResolutionKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -339,6 +348,7 @@ export default function ReviewPage() {
     : null;
   const resolutionKey =
     currentId && sessionPosition ? `${currentId}@${sessionPosition}` : null;
+  activeResolutionKeyRef.current = resolutionKey;
 
   useEffect(() => {
     if (loading || !currentQuiz || !resolutionKey || !currentIsObjective) {
@@ -349,7 +359,8 @@ export default function ReviewPage() {
     if (resolvedDisplay?.key === resolutionKey) return;
     if (resolvingRef.current === resolutionKey) return;
     resolvingRef.current = resolutionKey;
-    let cancelled = false;
+    const isCurrent = () =>
+      mountedRef.current && activeResolutionKeyRef.current === resolutionKey;
     void resolveReviewQuiz(currentQuiz, {
       quizzes,
       attempts,
@@ -364,8 +375,7 @@ export default function ReviewPage() {
               : [...prev, savedChild],
           );
         }
-        if (cancelled) return;
-        resolvingRef.current = null;
+        if (!isCurrent()) return;
         setResolvedDisplay({
           key: resolutionKey,
           rootId: currentQuiz.id,
@@ -376,8 +386,7 @@ export default function ReviewPage() {
         setNotice(result.fallbackReason);
       })
       .catch(() => {
-        if (cancelled) return;
-        resolvingRef.current = null;
+        if (!isCurrent()) return;
         setResolvedDisplay({
           key: resolutionKey,
           rootId: currentQuiz.id,
@@ -386,11 +395,12 @@ export default function ReviewPage() {
           fallbackReason: TRANSFER_FALLBACK_REASON,
         });
         setNotice(TRANSFER_FALLBACK_REASON);
+      })
+      .finally(() => {
+        if (resolvingRef.current === resolutionKey) {
+          resolvingRef.current = null;
+        }
       });
-    return () => {
-      cancelled = true;
-      if (resolvingRef.current === resolutionKey) resolvingRef.current = null;
-    };
   }, [
     loading,
     currentQuiz,
@@ -887,7 +897,7 @@ async function saveKnowledgeForArticle(
 
       {!loading && roots.length === 0 ? (
         <p className="text-sm text-slate-600 dark:text-slate-300">
-          まだ復習カードがありません。分析画面で記事を分析し、理解度問題を保存してください。
+          まだ復習カードがありません。分析画面で記事を分析し、5問の短答式問題を保存してください。
         </p>
       ) : !loading && dueIds.length === 0 ? (
         <div className="rounded-lg border border-slate-200 p-4 dark:border-slate-700">

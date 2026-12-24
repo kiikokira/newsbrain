@@ -51,12 +51,10 @@ export async function getQuizBank(key: string): Promise<unknown | null> {
         .prepare("SELECT payload_json FROM quiz_bank WHERE content_key = ?")
         .bind(key);
       let row: unknown = null;
-      const first = stmt.first;
-      const all = stmt.all;
-      if (typeof first === "function") {
-        row = await first<{ payload_json?: unknown }>();
-      } else if (typeof all === "function") {
-        const res = await all<{ payload_json?: unknown }>();
+      if (typeof stmt.first === "function") {
+        row = await stmt.first<{ payload_json?: unknown }>();
+      } else if (typeof stmt.all === "function") {
+        const res = await stmt.all<{ payload_json?: unknown }>();
         const rows = Array.isArray(res) ? res : (res?.results ?? []);
         row = rows[0] ?? null;
       }

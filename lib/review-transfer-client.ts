@@ -57,7 +57,7 @@ export async function resolveReviewQuiz(
     usedTransfer: true,
     fallbackReason: null,
   });
-  const format = root.format ?? root.payload.format;
+  const format = root.payload.format;
   const saveChild =
     context.saveChild ??
     (async (quiz: QuizEntry): Promise<void> => {
