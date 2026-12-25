@@ -103,7 +103,7 @@ export const OVERVIEW_RETRY_SUFFIX = STAGE_RETRY_SUFFIX;
 export const TERMS_PROMPT_VERSION = "terms-v1";
 export const IMPACTS_PROMPT_VERSION = "impacts-v1";
 export const OUTLOOK_PROMPT_VERSION = "outlook-v1";
-export const QUIZ_PROMPT_VERSION = "quiz-v4-objective";
+export const QUIZ_PROMPT_VERSION = "quiz-v5-verified";
 
 export const QUIZ_OBJECTIVE_SYSTEM = [
   BASE_RULES,
@@ -188,6 +188,7 @@ export const QUIZ_REVISE_SYSTEM = [
   "- 記事外の事実・数値・固有名詞を作らない。根拠は【記事】だけに置く。確認できない事項は「確認できない」と書く。",
   "- 指摘されていない問題は不要に変えない。ただし5問全体の形式重複なし・小論文スキル3種類以上・制約は守る。",
   "- 問題はちょうど5問。各modeのJSON形・文字数上限・解説必須・ID制約は元の客観問題と同じルールに従う。",
+  "- 制約再掲: promptは160字以内、materialは300字以内、選択肢・項目・ノード・左右項目のtextは70字以内、idは20字以内。choiceはoptions 2〜4件・answerIdはoptions内・wrongChoicesは正解以外の全誤答肢に1件ずつ（各reason 100字以内）。非choiceはwrongChoicesを持たない。orderは全itemIdの順列、classifyは固定3グループ、matchは全単射、relationはnodes参照・自己ループなし。",
 ].join("\n");
 
 /** 5問の修正用messages配列を作る（記事ソース＋元問題JSON＋critical指摘）。 */

@@ -1,5 +1,5 @@
 /**
- * サーバー専用: 5問一括の客観問題生成（1回のAI呼び出し＋修復再試行1回）。
+ * サーバー専用: 5問一括の客観問題生成（生成→監査→必要時修正→再監査の有界パイプライン）。
  * 通信は lib/ai/routeChat の chatAndRecord 経由（直接fetchしない）。
  * 同時実行1（withSlot）、共有問題バンク（D1/メモリ）で再利用する。
  * 不正な出力からは偽問題を作らず、502でエラーを返す。
@@ -25,12 +25,17 @@ import { cacheKey, hashArticle } from "../../../../lib/cache";
 import {
   QUIZ_PROMPT_VERSION,
   STAGE_RETRY_SUFFIX,
+  buildQuizAuditMessages,
   buildQuizMessages,
+  buildQuizReviseMessages,
 } from "../../../../lib/prompts";
 import {
   ObjectiveQuizSetSchema,
+  QuizAuditResultSchema,
   type ObjectiveQuiz,
   type ObjectiveQuizSet,
+  type QuizAuditIssue,
+  type QuizAuditResult,
 } from "../../../../lib/schemas";
 import { ungroundedNumbers } from "../../../../lib/objective-grounding";
 import { normalizeObjectiveQuizSetInput } from "../../../../lib/quiz-normalize";
@@ -41,6 +46,15 @@ export const OLLAMA_DOWN_MESSAGE =
 export const NO_MODEL_MESSAGE =
   "AIモデルが見つかりません。Ollamaにモデルをインストールしてください。";
 export const UNKNOWN_MESSAGE = "確認できない";
+export const QUALITY_CHECK_FAILED_MESSAGE =
+  "問題の品質確認を通過できませんでした。少し時間をおいて、もう一度お試しください。";
+
+class QualityCheckError extends Error {
+  constructor() {
+    super(QUALITY_CHECK_FAILED_MESSAGE);
+    this.name = "QualityCheckError";
+  }
+}
 
 const NUM_PREDICT = 4096;
 const QUIZ_SOURCE_LIMIT = 4000;
@@ -120,6 +134,95 @@ async function generateQuiz(
   throw new Error(UNKNOWN_MESSAGE);
 }
 
+function parseAuditText(text: string): QuizAuditResult | null {
+  let raw: unknown;
+  try {
+    raw = extractJson(text);
+  } catch {
+    return null;
+  }
+  const parsed = QuizAuditResultSchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
+}
+
+/** 監査を1回実行し、JSON/スキーマ不正なら修復再試行1回。2回とも不正なら品質確認失敗。 */
+async function runAudit(
+  questions: ObjectiveQuiz[],
+  source: string,
+  opts: StageCall,
+): Promise<QuizAuditResult> {
+  const messages = buildQuizAuditMessages({ source, questions });
+  const first = await chatContent(messages, opts);
+  const firstAudit = parseAuditText(first);
+  if (firstAudit) return firstAudit;
+
+  const second = await chatContent(
+    [
+      ...messages,
+      { role: "assistant", content: first },
+      { role: "user", content: STAGE_RETRY_SUFFIX },
+    ],
+    opts,
+  );
+  const secondAudit = parseAuditText(second);
+  if (secondAudit) return secondAudit;
+  throw new QualityCheckError();
+}
+
+/** 修正版を1回生成し、正規化・スキーマ・数値グラウンディング不合格なら修復再試行1回。 */
+async function runRevision(
+  questions: ObjectiveQuiz[],
+  issues: QuizAuditIssue[],
+  source: string,
+  opts: StageCall,
+): Promise<ObjectiveQuizSet> {
+  const messages = buildQuizReviseMessages({ source, questions, issues });
+  const first = await chatContent(messages, opts);
+  const firstSet = parseQuizSetText(first, source);
+  if (firstSet) return firstSet;
+
+  const second = await chatContent(
+    [
+      ...messages,
+      { role: "assistant", content: first },
+      { role: "user", content: STAGE_RETRY_SUFFIX },
+    ],
+    opts,
+  );
+  const secondSet = parseQuizSetText(second, source);
+  if (secondSet) return secondSet;
+  throw new QualityCheckError();
+}
+
+/**
+ * 生成→監査。criticalが無くapprovedなら生成結果を採用。
+ * criticalがあれば修正→再監査し、合格した修正版だけを返す。
+ */
+async function generateVerifiedQuiz(
+  source: string,
+  opts: StageCall,
+): Promise<ObjectiveQuizSet> {
+  const base = await generateQuiz(source, opts);
+  const audit = await runAudit(base.questions, source, opts);
+  const criticalIssues = audit.issues.filter(
+    (issue) => issue.severity === "critical",
+  );
+  if (criticalIssues.length === 0 && audit.approved === true) return base;
+
+  const revised = await runRevision(
+    base.questions,
+    criticalIssues,
+    source,
+    opts,
+  );
+  const reAudit = await runAudit(revised.questions, source, opts);
+  const remainingCritical = reAudit.issues.some(
+    (issue) => issue.severity === "critical",
+  );
+  if (reAudit.approved === true && !remainingCritical) return revised;
+  throw new QualityCheckError();
+}
+
 async function readBankedSet(
   key: string,
   source: string,
@@ -191,7 +294,7 @@ export async function POST(request: Request) {
           contextLen: env.contextLen,
           signal: request.signal,
         };
-        const data = await generateQuiz(source, opts);
+        const data = await generateVerifiedQuiz(source, opts);
         const set: ObjectiveQuizSet = { questions: data.questions };
         try {
           await putQuizBank({
@@ -208,6 +311,12 @@ export async function POST(request: Request) {
     );
     return NextResponse.json(result);
   } catch (e) {
+    if (e instanceof QualityCheckError) {
+      return NextResponse.json(
+        { message: QUALITY_CHECK_FAILED_MESSAGE },
+        { status: 502 },
+      );
+    }
     if (e instanceof OllamaChatError) {
       const message =
         e.code === "NO_MODEL" ? NO_MODEL_MESSAGE : OLLAMA_DOWN_MESSAGE;
