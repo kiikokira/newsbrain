@@ -172,7 +172,7 @@ export function buildQuizAuditMessages(input: {
       role: "user",
       content: [
         `【記事】\n${input.source}`,
-        `【候補問題】\n${JSON.stringify(input.questions, null, 2)}`,
+        `【候補問題】\n${JSON.stringify(input.questions)}`,
         "上記の候補問題5問を監査し、スキーマ通りのJSONだけで判定を出力してください。",
       ].join("\n\n"),
     },
@@ -203,8 +203,8 @@ export function buildQuizReviseMessages(input: {
       role: "user",
       content: [
         `【記事】\n${input.source}`,
-        `【元の5問】\n${JSON.stringify(input.questions, null, 2)}`,
-        `【監査のcritical指摘】\n${JSON.stringify(input.issues, null, 2)}`,
+        `【元の5問】\n${JSON.stringify(input.questions)}`,
+        `【監査のcritical指摘】\n${JSON.stringify(input.issues)}`,
         "上記の指摘を反映した5問全体の修正版を、スキーマ通りのJSONだけで出力してください。",
       ].join("\n\n"),
     },
@@ -242,7 +242,7 @@ export function buildObjectiveFeedbackMessages(input: {
       role: "user",
       content: [
         `【記事文脈】\n${input.sourceContext}`,
-        `【問題】\n${JSON.stringify(input.question, null, 2)}`,
+        `【問題】\n${JSON.stringify(input.question)}`,
         `【利用者の解答】\n${input.responseText}`,
         `【正誤】\n${input.correct ? "正解" : "不正解"}`,
         `【正解】\n${input.correctAnswer}`,

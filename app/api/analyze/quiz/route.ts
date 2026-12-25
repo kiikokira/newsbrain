@@ -57,6 +57,9 @@ class QualityCheckError extends Error {
 }
 
 const NUM_PREDICT = 4096;
+const AUDIT_NUM_PREDICT = 1024;
+const RETRY_RESERVE_MARGIN = 64;
+const RETRY_SUFFIX_RESERVE = STAGE_RETRY_SUFFIX.length + RETRY_RESERVE_MARGIN;
 const QUIZ_SOURCE_LIMIT = 4000;
 
 interface StageCall {
@@ -65,9 +68,56 @@ interface StageCall {
   signal: AbortSignal;
 }
 
-/** 入力文字数の上限: contextから出力分を差し引いた概算（日本語2字≒1token）。 */
+/** ステージの入力文字数上限: contextから出力分と余裕を差し引いた概算（日本語2字≒1token）。 */
+export function promptBudgetChars(contextLen: number, maxTokens: number): number {
+  return Math.max(1500, (contextLen - maxTokens - 500) * 2);
+}
+
+/** 生成ステージの入力文字数上限（既存export維持: 生成の出力枠4096で計算）。 */
 export function inputBudgetChars(contextLen: number): number {
-  return Math.max(1500, (contextLen - NUM_PREDICT - 500) * 2);
+  return promptBudgetChars(contextLen, NUM_PREDICT);
+}
+
+function totalMessageChars(messages: ChatOllamaMessage[]): number {
+  return messages.reduce((sum, message) => sum + message.content.length, 0);
+}
+
+/**
+ * 初回promptをステージ予算内に収める。固定部分（system・問題/監査JSON・枠）に
+ * 収まる分だけprompt用sourceを切り詰め（検証・数値グラウンディングは元sourceを使う）、
+ * 修復再試行でSTAGE_RETRY_SUFFIXを足す余白も予約する。
+ * 空sourceでも固定部分が予算を超える場合は送信せずnullを返す。
+ */
+function buildInitialStageMessages(
+  budgetChars: number,
+  source: string,
+  build: (source: string) => ChatOllamaMessage[],
+): ChatOllamaMessage[] | null {
+  const fixedChars = totalMessageChars(build(""));
+  const sourceAllowance = budgetChars - RETRY_SUFFIX_RESERVE - fixedChars;
+  if (sourceAllowance < 0) return null;
+  return build(source.slice(0, sourceAllowance));
+}
+
+/**
+ * 修復再試行用messages。直前出力は残り予算に収まるよう切り詰め、
+ * 全message contentの合計がステージ予算を超えないようにする。
+ */
+function buildRetryStageMessages(
+  initialMessages: ChatOllamaMessage[],
+  previousOutput: string,
+  budgetChars: number,
+): ChatOllamaMessage[] {
+  const remaining =
+    budgetChars -
+    totalMessageChars(initialMessages) -
+    STAGE_RETRY_SUFFIX.length;
+  const cappedOutput = previousOutput.slice(0, Math.max(0, remaining));
+  return [
+    ...initialMessages,
+    { role: "assistant", content: cappedOutput },
+    { role: "user", content: STAGE_RETRY_SUFFIX },
+  ];
 }
 
 function extractJson(text: unknown): unknown {
@@ -81,11 +131,12 @@ function extractJson(text: unknown): unknown {
 async function chatContent(
   messages: ChatOllamaMessage[],
   opts: StageCall,
+  maxTokens: number = NUM_PREDICT,
 ): Promise<string> {
   return chatAndRecord(messages, {
     model: opts.model,
     contextLen: opts.contextLen,
-    maxTokens: NUM_PREDICT,
+    maxTokens,
     signal: opts.signal,
     kind: "quiz",
   });
@@ -116,18 +167,20 @@ async function generateQuiz(
   source: string,
   opts: StageCall,
 ): Promise<ObjectiveQuizSet> {
-  const messages = buildQuizMessages(source);
-  const first = await chatContent(messages, opts);
+  const budgetChars = promptBudgetChars(opts.contextLen, NUM_PREDICT);
+  const messages = buildInitialStageMessages(budgetChars, source, (promptSource) =>
+    buildQuizMessages(promptSource),
+  );
+  // 空sourceでも固定部分が予算を超える場合は送信しない。
+  if (!messages) throw new Error(UNKNOWN_MESSAGE);
+  const first = await chatContent(messages, opts, NUM_PREDICT);
   const firstSet = parseQuizSetText(first, source);
   if (firstSet) return firstSet;
 
   const second = await chatContent(
-    [
-      ...messages,
-      { role: "assistant", content: first },
-      { role: "user", content: STAGE_RETRY_SUFFIX },
-    ],
+    buildRetryStageMessages(messages, first, budgetChars),
     opts,
+    NUM_PREDICT,
   );
   const secondSet = parseQuizSetText(second, source);
   if (secondSet) return secondSet;
@@ -151,18 +204,20 @@ async function runAudit(
   source: string,
   opts: StageCall,
 ): Promise<QuizAuditResult> {
-  const messages = buildQuizAuditMessages({ source, questions });
-  const first = await chatContent(messages, opts);
+  const budgetChars = promptBudgetChars(opts.contextLen, AUDIT_NUM_PREDICT);
+  const messages = buildInitialStageMessages(budgetChars, source, (promptSource) =>
+    buildQuizAuditMessages({ source: promptSource, questions }),
+  );
+  // 空sourceでもsystem+候補問題JSONが監査予算を超える場合は送信せず品質確認失敗にする。
+  if (!messages) throw new QualityCheckError();
+  const first = await chatContent(messages, opts, AUDIT_NUM_PREDICT);
   const firstAudit = parseAuditText(first);
   if (firstAudit) return firstAudit;
 
   const second = await chatContent(
-    [
-      ...messages,
-      { role: "assistant", content: first },
-      { role: "user", content: STAGE_RETRY_SUFFIX },
-    ],
+    buildRetryStageMessages(messages, first, budgetChars),
     opts,
+    AUDIT_NUM_PREDICT,
   );
   const secondAudit = parseAuditText(second);
   if (secondAudit) return secondAudit;
@@ -176,18 +231,20 @@ async function runRevision(
   source: string,
   opts: StageCall,
 ): Promise<ObjectiveQuizSet> {
-  const messages = buildQuizReviseMessages({ source, questions, issues });
-  const first = await chatContent(messages, opts);
+  const budgetChars = promptBudgetChars(opts.contextLen, NUM_PREDICT);
+  const messages = buildInitialStageMessages(budgetChars, source, (promptSource) =>
+    buildQuizReviseMessages({ source: promptSource, questions, issues }),
+  );
+  // 空sourceでもsystem+元問題+指摘JSONが修正予算を超える場合は送信せず品質確認失敗にする。
+  if (!messages) throw new QualityCheckError();
+  const first = await chatContent(messages, opts, NUM_PREDICT);
   const firstSet = parseQuizSetText(first, source);
   if (firstSet) return firstSet;
 
   const second = await chatContent(
-    [
-      ...messages,
-      { role: "assistant", content: first },
-      { role: "user", content: STAGE_RETRY_SUFFIX },
-    ],
+    buildRetryStageMessages(messages, first, budgetChars),
     opts,
+    NUM_PREDICT,
   );
   const secondSet = parseQuizSetText(second, source);
   if (secondSet) return secondSet;

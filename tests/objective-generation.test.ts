@@ -9,8 +9,9 @@ import {
   STAGE_RETRY_SUFFIX,
   buildQuizEssayMessages,
   buildQuizMessages,
+  buildQuizReviseMessages,
 } from "../lib/prompts";
-import { ObjectiveQuizSetSchema, type ObjectiveQuiz } from "../lib/schemas";
+import { ObjectiveQuizSetSchema, type ObjectiveQuiz, type QuizAuditIssue } from "../lib/schemas";
 import {
   clearQuizBankMemoryForTests,
   getQuizBank,
@@ -22,6 +23,7 @@ import {
   POST,
   QUALITY_CHECK_FAILED_MESSAGE,
   UNKNOWN_MESSAGE,
+  promptBudgetChars,
 } from "../app/api/analyze/quiz/route";
 
 const mockedChat = vi.hoisted(() => vi.fn());
@@ -80,10 +82,33 @@ const criticalAudit = (
     ],
   });
 
+const maxCriticalIssues = (): QuizAuditIssue[] =>
+  Array.from({ length: 20 }, (_, i) => ({
+    questionIndex: i % 5,
+    severity: "critical" as const,
+    code: "wrong_answer" as const,
+    reason: `${i}:${"あ".repeat(195)}`,
+  }));
+
 const defaultModel = (): string => resolveRequestModel(undefined).model;
 
 const quizKey = (version: string): string =>
   cacheKey(hashArticle(SOURCE), defaultModel(), version);
+
+const messageChars = (messages: { content: string }[]): number =>
+  messages.reduce((sum, message) => sum + message.content.length, 0);
+
+function expectAllCallsWithinBudget(contextLen = 8192): void {
+  for (const [messages, opts] of mockedChat.mock.calls as [
+    { content: string }[],
+    { maxTokens: number; kind: string },
+  ][]) {
+    expect(opts.kind).toBe("quiz");
+    expect(messageChars(messages)).toBeLessThanOrEqual(
+      promptBudgetChars(contextLen, opts.maxTokens),
+    );
+  }
+}
 
 const choiceQuestion = (format = "key_point"): Draft => ({
   mode: "choice",
@@ -202,6 +227,202 @@ const normalSet = (): { questions: Draft[] } => ({
   ],
 });
 
+/** data_reading以外の自由記述を長くした、監査/修正予算に近づく現実的な大きめセット。 */
+const largeSet = (): { questions: Draft[] } => {
+  const set = clone(normalSet()) as { questions: Draft[] };
+  for (const q of set.questions) {
+    if (q.format === "data_reading") continue;
+    q.prompt = `大きな問題文:${"あ".repeat(95)}`;
+    q.material = `補足:${"い".repeat(195)}`;
+    q.explanation.correct = `解説:${"か".repeat(95)}`;
+    q.explanation.essayTip = `小論文:${"け".repeat(75)}`;
+    q.explanation.background = `背景:${"こ".repeat(95)}`;
+    if (q.mode === "choice") {
+      q.options = q.options.map((o: Draft, i: number) => ({
+        id: o.id,
+        text: `選択肢${i}:${"う".repeat(40)}`,
+      }));
+      q.explanation.wrongChoices = q.explanation.wrongChoices.map(
+        (w: Draft, i: number) => ({
+          optionId: w.optionId,
+          reason: `理由${i}:${"き".repeat(60)}`,
+        }),
+      );
+    }
+    if (q.mode === "order") {
+      q.items = q.items.map((item: Draft, i: number) => ({
+        id: item.id,
+        text: `項目${i}:${"え".repeat(40)}`,
+      }));
+      q.explanation.pitfalls = [0, 1, 2].map(
+        (i) => `注意${i}:${"お".repeat(60)}`,
+      );
+    }
+    if (q.mode === "match") {
+      q.lefts = q.lefts.map((left: Draft, i: number) => ({
+        id: left.id,
+        text: `左${i}:${"か".repeat(40)}`,
+      }));
+      q.rights = q.rights.map((right: Draft, i: number) => ({
+        id: right.id,
+        text: `右${i}:${"き".repeat(40)}`,
+      }));
+      q.explanation.pitfalls = [0, 1, 2].map(
+        (i) => `注意${i}:${"お".repeat(60)}`,
+      );
+    }
+  }
+  return set;
+};
+
+/** 全フィールドをスキーマ上限まで埋めた最悪ケースの5問セット。 */
+const maxSizeSet = (): { questions: Draft[] } => ({
+  questions: [
+    {
+      mode: "choice",
+      format: "key_point",
+      prompt: "あ".repeat(160),
+      material: "い".repeat(300),
+      options: [
+        { id: "o1", text: "う".repeat(70) },
+        { id: "o2", text: "え".repeat(70) },
+        { id: "o3", text: "お".repeat(70) },
+        { id: "o4", text: "か".repeat(70) },
+      ],
+      answerId: "o1",
+      explanation: {
+        correct: "き".repeat(160),
+        wrongChoices: [
+          { optionId: "o2", reason: "く".repeat(100) },
+          { optionId: "o3", reason: "け".repeat(100) },
+          { optionId: "o4", reason: "こ".repeat(100) },
+        ],
+        essayTip: "さ".repeat(120),
+        background: "し".repeat(160),
+      },
+    },
+    {
+      mode: "order",
+      format: "cause_order",
+      prompt: "す".repeat(160),
+      material: "せ".repeat(300),
+      items: [
+        { id: "i1", text: "そ".repeat(70) },
+        { id: "i2", text: "た".repeat(70) },
+        { id: "i3", text: "ち".repeat(70) },
+        { id: "i4", text: "つ".repeat(70) },
+        { id: "i5", text: "て".repeat(70) },
+      ],
+      answerOrder: ["i1", "i2", "i3", "i4", "i5"],
+      explanation: {
+        correct: "と".repeat(160),
+        pitfalls: ["な".repeat(100), "に".repeat(100), "ぬ".repeat(100)],
+        essayTip: "ね".repeat(120),
+        background: "の".repeat(160),
+      },
+    },
+    {
+      mode: "classify",
+      format: "fact_opinion_inference",
+      prompt: "は".repeat(160),
+      material: "ひ".repeat(300),
+      groups: [
+        { id: "fact", label: "事実" },
+        { id: "opinion", label: "意見" },
+        { id: "inference", label: "推測" },
+      ],
+      items: [
+        { id: "c1", text: "ふ".repeat(70) },
+        { id: "c2", text: "へ".repeat(70) },
+        { id: "c3", text: "ほ".repeat(70) },
+        { id: "c4", text: "ま".repeat(70) },
+        { id: "c5", text: "み".repeat(70) },
+        { id: "c6", text: "む".repeat(70) },
+      ],
+      answer: {
+        c1: "fact",
+        c2: "opinion",
+        c3: "inference",
+        c4: "fact",
+        c5: "opinion",
+        c6: "inference",
+      },
+      explanation: {
+        correct: "め".repeat(160),
+        pitfalls: ["も".repeat(100), "や".repeat(100), "ゆ".repeat(100)],
+        essayTip: "よ".repeat(120),
+        background: "ら".repeat(160),
+      },
+    },
+    {
+      mode: "match",
+      format: "perspectives",
+      prompt: "り".repeat(160),
+      material: "る".repeat(300),
+      lefts: [
+        { id: "l1", text: "れ".repeat(70) },
+        { id: "l2", text: "ろ".repeat(70) },
+        { id: "l3", text: "わ".repeat(70) },
+        { id: "l4", text: "を".repeat(70) },
+      ],
+      rights: [
+        { id: "r1", text: "ん".repeat(70) },
+        { id: "r2", text: "が".repeat(70) },
+        { id: "r3", text: "ぎ".repeat(70) },
+        { id: "r4", text: "ぐ".repeat(70) },
+      ],
+      answer: { l1: "r1", l2: "r2", l3: "r3", l4: "r4" },
+      explanation: {
+        correct: "げ".repeat(160),
+        pitfalls: ["ご".repeat(100), "ざ".repeat(100), "じ".repeat(100)],
+        essayTip: "ず".repeat(120),
+        background: "ぜ".repeat(160),
+      },
+    },
+    {
+      mode: "relation",
+      format: "relation_sort",
+      prompt: "ぞ".repeat(160),
+      material: "だ".repeat(300),
+      nodes: [
+        { id: "n1", text: "ぢ".repeat(70) },
+        { id: "n2", text: "づ".repeat(70) },
+        { id: "n3", text: "で".repeat(70) },
+        { id: "n4", text: "ど".repeat(70) },
+      ],
+      edges: [
+        {
+          id: "e1",
+          from: "n1",
+          to: "n2",
+          options: ["ば".repeat(70), "ぱ".repeat(70), "び".repeat(70), "ぴ".repeat(70)],
+          answer: "ば".repeat(70),
+        },
+        {
+          id: "e2",
+          from: "n2",
+          to: "n3",
+          options: ["ぶ".repeat(70), "ぷ".repeat(70), "べ".repeat(70), "ぺ".repeat(70)],
+          answer: "ぶ".repeat(70),
+        },
+        {
+          id: "e3",
+          from: "n3",
+          to: "n4",
+          options: ["ぼ".repeat(70), "ぽ".repeat(70), "む".repeat(70), "め".repeat(70)],
+          answer: "ぼ".repeat(70),
+        },
+      ],
+      explanation: {
+        correct: "も".repeat(160),
+        pitfalls: ["や".repeat(100), "ゆ".repeat(100), "よ".repeat(100)],
+        essayTip: "ら".repeat(120),
+        background: "り".repeat(160),
+      },
+    },
+  ],
+});
+
 async function postQuiz(body: Record<string, unknown>): Promise<Response> {
   return POST(
     new Request("http://localhost/api/analyze/quiz", {
@@ -268,6 +489,12 @@ describe("objective quiz prompt", () => {
       "問題の品質確認を通過できませんでした。少し時間をおいて、もう一度お試しください。",
     );
   });
+
+  it("ステージ別プロンプト予算は2字≒1tokenの保守モデルで出力枠ごとに変わる", () => {
+    expect(promptBudgetChars(8192, 4096)).toBe(7192);
+    expect(promptBudgetChars(8192, 1024)).toBe(13336);
+    expect(promptBudgetChars(4096, 4096)).toBe(1500);
+  });
 });
 
 describe("POST /api/analyze/quiz objective generation", () => {
@@ -298,9 +525,12 @@ describe("POST /api/analyze/quiz objective generation", () => {
     expect(auditMessages[1].content).toContain(SOURCE);
     expect(auditMessages[1].content).toContain("筆者の最も伝えたい主張はどれか。");
     for (const opts of [genOpts, auditOpts]) {
-      expect(opts).toMatchObject({ maxTokens: 4096, kind: "quiz" });
+      expect(opts).toMatchObject({ kind: "quiz" });
       expect(typeof opts.model).toBe("string");
     }
+    expect(genOpts).toMatchObject({ maxTokens: 4096, kind: "quiz" });
+    expect(auditOpts).toMatchObject({ maxTokens: 1024, kind: "quiz" });
+    expectAllCallsWithinBudget();
     expect(await getQuizBank(quizKey(QUIZ_PROMPT_VERSION))).not.toBeNull();
 
     const second = await postQuiz({ text: SOURCE });
@@ -672,9 +902,13 @@ describe("POST /api/analyze/quiz objective generation", () => {
     }[];
     expect(reAuditMessages[0]).toEqual({ role: "system", content: QUIZ_AUDIT_SYSTEM });
     expect(reAuditMessages[1].content).toContain("修正後の主張はどれか。");
+    expect(
+      mockedChat.mock.calls.map((call) => call[1].maxTokens),
+    ).toEqual([4096, 1024, 4096, 1024]);
     for (const call of mockedChat.mock.calls) {
-      expect(call[1]).toMatchObject({ maxTokens: 4096, kind: "quiz" });
+      expect(call[1]).toMatchObject({ kind: "quiz" });
     }
+    expectAllCallsWithinBudget();
   });
 
   it("監査がminorだけならapproved trueで元の5問を返す", async () => {
@@ -910,5 +1144,139 @@ describe("POST /api/analyze/quiz objective generation", () => {
       cacheKey(hashArticle(SOURCE), model, "quiz-v4-objective"),
     )) as { questions: ObjectiveQuiz[] } | null;
     expect(v4?.questions[0].prompt).toBe("旧v4キャッシュの問題文。");
+  });
+
+  it("大きなsourceでは全stageのpromptを予算内に切り詰め、検証は元source全体を使う", async () => {
+    const tailNumber = "987654";
+    const prefix = "記事本文。売上は1000億円、前年比20%。";
+    const longSource =
+      prefix +
+      "あ".repeat(4000 - prefix.length - tailNumber.length) +
+      tailNumber;
+    expect(longSource).toHaveLength(4000);
+
+    const revised = largeSet();
+    revised.questions[0].prompt = `末尾の${tailNumber}を踏まえた主張はどれか。`;
+    scriptChat({
+      generate: [JSON.stringify(largeSet())],
+      audit: [criticalAudit(), approvedAudit()],
+      revise: [JSON.stringify(revised)],
+    });
+
+    const res = await postQuiz({ text: longSource });
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      questions: ObjectiveQuiz[];
+      fromCache: boolean;
+    };
+    expect(body.fromCache).toBe(false);
+    expect(body.questions[0].prompt).toBe(revised.questions[0].prompt);
+    expect(stageCalls).toEqual(["generate", "audit", "revise", "audit"]);
+    expect(mockedChat.mock.calls.map((call) => call[1].maxTokens)).toEqual([
+      4096, 1024, 4096, 1024,
+    ]);
+    expectAllCallsWithinBudget();
+
+    const revisionPrompt = (
+      mockedChat.mock.calls[2][0] as { role: string; content: string }[]
+    )
+      .map((message) => message.content)
+      .join("\n");
+    expect(revisionPrompt).not.toContain(tailNumber);
+  });
+
+  it("修復再試行では巨大な直前出力を切り詰め、全stageのpromptを予算内に収める", async () => {
+    const hugeInvalid = `{"broken":${"x".repeat(20000)}`;
+    const revised = normalSet();
+    revised.questions[0].prompt = "修正後の主張はどれか。";
+    scriptChat({
+      generate: [hugeInvalid, JSON.stringify(normalSet())],
+      audit: [hugeInvalid, criticalAudit(), approvedAudit()],
+      revise: [hugeInvalid, JSON.stringify(revised)],
+    });
+
+    const res = await postQuiz({ text: SOURCE });
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      questions: ObjectiveQuiz[];
+      fromCache: boolean;
+    };
+    expect(body.questions[0].prompt).toBe(revised.questions[0].prompt);
+    expect(stageCalls).toEqual([
+      "generate",
+      "generate",
+      "audit",
+      "audit",
+      "revise",
+      "revise",
+      "audit",
+    ]);
+    expect(mockedChat).toHaveBeenCalledTimes(7);
+    expectAllCallsWithinBudget();
+    for (const retryIndex of [1, 3, 5]) {
+      const retryMessages = mockedChat.mock.calls[retryIndex][0] as {
+        role: string;
+        content: string;
+      }[];
+      const assistant = retryMessages.find(
+        (message) => message.role === "assistant",
+      );
+      expect(assistant).toBeDefined();
+      expect(assistant!.content.length).toBeGreaterThan(0);
+      expect(assistant!.content.length).toBeLessThan(hugeInvalid.length);
+      expect(assistant!.content).toBe(
+        hugeInvalid.slice(0, assistant!.content.length),
+      );
+    }
+  });
+
+  it("スキーマ上限の最悪ケース5問でも生成・監査promptは予算内に収まる", async () => {
+    expect(ObjectiveQuizSetSchema.safeParse(maxSizeSet()).success).toBe(true);
+    scriptChat({
+      generate: [JSON.stringify(maxSizeSet())],
+      audit: [approvedAudit()],
+    });
+
+    const res = await postQuiz({ text: SOURCE });
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      questions: ObjectiveQuiz[];
+      fromCache: boolean;
+    };
+    expect(body.fromCache).toBe(false);
+    expect(body.questions).toHaveLength(5);
+    expect(stageCalls).toEqual(["generate", "audit"]);
+    expect(mockedChat).toHaveBeenCalledTimes(2);
+    expectAllCallsWithinBudget();
+  });
+
+  it("最悪ケース5問+最大critical指摘で修正の固定promptが予算超過なら送信せず502で保存しない", async () => {
+    const issues = maxCriticalIssues();
+    const fixedRevision = buildQuizReviseMessages({
+      source: "",
+      questions: ObjectiveQuizSetSchema.parse(maxSizeSet()).questions,
+      issues,
+    });
+    expect(messageChars(fixedRevision)).toBeGreaterThan(
+      promptBudgetChars(8192, 4096),
+    );
+    scriptChat({
+      generate: [JSON.stringify(maxSizeSet())],
+      audit: [JSON.stringify({ approved: false, issues })],
+    });
+
+    const res = await postQuiz({ text: SOURCE });
+
+    expect(res.status).toBe(502);
+    const body = (await res.json()) as { message?: string; questions?: unknown };
+    expect(body.message).toBe(QUALITY_CHECK_FAILED_MESSAGE);
+    expect(body.questions).toBeUndefined();
+    expect(stageCalls).toEqual(["generate", "audit"]);
+    expect(mockedChat).toHaveBeenCalledTimes(2);
+    expectAllCallsWithinBudget();
+    expect(await getQuizBank(quizKey(QUIZ_PROMPT_VERSION))).toBeNull();
   });
 });
