@@ -954,27 +954,6 @@ async function saveKnowledgeForArticle(
         <p className="text-sm text-slate-600 dark:text-slate-300">
           まだ復習カードがありません。分析画面で記事を分析し、5問の短答式問題を保存してください。
         </p>
-      ) : !loading && dueIds.length === 0 ? (
-        <div className="rounded-lg border border-slate-200 p-4 dark:border-slate-700">
-          <h2 className="text-lg font-bold">今日の復習は完了です</h2>
-          <p className="mt-2 text-sm text-slate-600 dark:text-slate-300">
-            期限前のカードはありません
-          </p>
-        </div>
-      ) : !loading && session && complete ? (
-        <div className="rounded-lg border border-slate-200 p-4 dark:border-slate-700">
-          <h2 className="text-lg font-bold">今日の復習は完了です</h2>
-          <p className="mt-2 text-sm">
-            {stats.total === 0
-              ? "まだ記録がありません"
-              : `${stats.correct}/${stats.total}問正解（正答率${stats.accuracy ?? 0}%）`}
-          </p>
-          {completedNextDue && (
-            <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-              次回 {formatDate(completedNextDue)}
-            </p>
-          )}
-        </div>
       ) : !loading && session && !complete && current && progress && currentQuiz && displayQuiz ? (
         <>
           <div className="rounded-lg border border-slate-200 p-3 text-sm dark:border-slate-700">
@@ -1328,6 +1307,27 @@ async function saveKnowledgeForArticle(
                 )}
           </div>
         </>
+      ) : !loading && session && complete && session.order.length > 0 ? (
+        <div className="rounded-lg border border-slate-200 p-4 dark:border-slate-700">
+          <h2 className="text-lg font-bold">今日の復習は完了です</h2>
+          <p className="mt-2 text-sm">
+            {stats.total === 0
+              ? "まだ記録がありません"
+              : `${stats.correct}/${stats.total}問正解（正答率${stats.accuracy ?? 0}%）`}
+          </p>
+          {completedNextDue && (
+            <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+              次回 {formatDate(completedNextDue)}
+            </p>
+          )}
+        </div>
+      ) : !loading && dueIds.length === 0 ? (
+        <div className="rounded-lg border border-slate-200 p-4 dark:border-slate-700">
+          <h2 className="text-lg font-bold">今日の復習は完了です</h2>
+          <p className="mt-2 text-sm text-slate-600 dark:text-slate-300">
+            期限前のカードはありません
+          </p>
+        </div>
       ) : null}
     </section>
   );

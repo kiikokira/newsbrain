@@ -918,4 +918,117 @@ describe("ReviewPage objective personal feedback integration", () => {
     expect(savedEvent.id).toBe(`learn-${root.id}`);
     expect(savedEvent.articleId).toBe("a-root");
   });
+
+  it("最後の期限カードでも回答結果と個別フィードバックを表示し続け、次の問題へで完了画面を表示する", async () => {
+    const root = objectiveQuiz("root-1", "a-root", rootPayload);
+    quizStore = [root];
+    articleStore = [
+      makeArticle("a-root", "元記事タイトル", {
+        summary: "元記事の要約",
+        points: ["元記事の要点"],
+        excerpt: ["元記事の抜粋"],
+      }),
+    ];
+    const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
+      if (url === "/api/analyze/objective-feedback") return feedbackResponse();
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { container } = await mount(React.createElement(ReviewPage));
+    await waitFor(
+      () => (container.textContent ?? "").includes("元の問題文はどれか。"),
+      "問題表示",
+    );
+    await click(findButton(container, "元の選択肢A"));
+    await click(findButton(container, "回答する"));
+
+    await waitFor(
+      () =>
+        (container.textContent ?? "").includes(personalFeedback.headline),
+      "最後のカードの個別フィードバック表示",
+    );
+
+    const resultText = container.textContent ?? "";
+    expect(resultText).not.toContain("期限前のカードはありません");
+    expect(resultText).not.toContain("今日の復習は完了です");
+    expect(resultText).toContain("不正解");
+    expect(resultText).toContain("正しい答え");
+    expect(resultText).toContain(rootPayload.explanation.correct);
+    expect(resultText).toContain(rootPayload.explanation.essayTip);
+    expect(resultText).toContain(rootPayload.explanation.background);
+    for (const value of Object.values(personalFeedback)) {
+      expect(resultText).toContain(value);
+    }
+    expect(findButton(container, "次の問題へ").disabled).toBe(false);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      "/api/analyze/objective-feedback",
+    );
+    expect(
+      fetchMock.mock.calls.some((call) => call[0] === "/api/analyze/grade"),
+    ).toBe(false);
+    expect(attemptStore).toHaveLength(1);
+    expect(eventStore).toHaveLength(1);
+    expect(vi.mocked(db.attempts.put)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(db.learnEvents.put)).toHaveBeenCalledTimes(1);
+
+    await click(findButton(container, "次の問題へ"));
+    await waitFor(
+      () =>
+        (container.textContent ?? "").includes("今日の復習は完了です") &&
+        (container.textContent ?? "").includes("0/1問正解（正答率0%）"),
+      "完了画面表示",
+    );
+    const completeText = container.textContent ?? "";
+    expect(completeText).toContain("今日の復習は完了です");
+    expect(completeText).toContain("0/1問正解（正答率0%）");
+    expect(completeText).toContain("次回 ");
+    expect(completeText).not.toContain("期限前のカードはありません");
+    expect(completeText).not.toContain("元の問題文はどれか。");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("初期状態で期限前カードのみのときは既存の期限前カードなし表示を出す", async () => {
+    const root = objectiveQuiz("root-1", "a-root", rootPayload);
+    quizStore = [root];
+    attemptStore = [
+      {
+        id: "att-correct",
+        quizId: root.id,
+        articleId: root.articleId,
+        correct: true,
+        score: 100,
+        reason: "正解",
+        at: "2026-12-24T01:00:00.000Z",
+      },
+    ];
+    eventStore = [
+      {
+        id: `learn-${root.id}`,
+        articleId: root.articleId,
+        kind: "review",
+        dueAt: "2099-01-01T00:00:00.000Z",
+        level: 2,
+      },
+    ];
+    articleStore = [makeArticle("a-root", "元記事タイトル")];
+    const fetchMock = vi.fn(async (url: string) => {
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { container } = await mount(React.createElement(ReviewPage));
+    await waitFor(
+      () =>
+        (container.textContent ?? "").includes("期限前のカードはありません"),
+      "期限前カードなし表示",
+    );
+    const text = container.textContent ?? "";
+    expect(text).toContain("今日の復習は完了です");
+    expect(text).not.toContain("元の問題文はどれか。");
+    expect(text).not.toContain("問正解（正答率");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
 });
