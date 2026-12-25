@@ -79,6 +79,63 @@ export function formatCorrectAnswer(quiz: ObjectiveQuiz): string {
   }
 }
 
+/** 利用者の回答を結果表示用の文字列にする。未回答・モード不一致は空文字。 */
+export function formatObjectiveResponse(
+  quiz: ObjectiveQuiz,
+  response: ObjectiveResponse | null | undefined,
+): string {
+  if (!response || response.mode !== quiz.mode) return "";
+  switch (quiz.mode) {
+    case "choice": {
+      if (response.mode !== "choice") return "";
+      const option = quiz.options.find((item) => item.id === response.optionId);
+      return option?.text ?? response.optionId;
+    }
+    case "order": {
+      if (response.mode !== "order") return "";
+      const items = new Map(quiz.items.map((item) => [item.id, item.text]));
+      return response.order.map((id) => items.get(id) ?? id).join(" → ");
+    }
+    case "classify": {
+      if (response.mode !== "classify") return "";
+      const labels = new Map<string, string>(
+        quiz.groups.map((group) => [group.id, group.label]),
+      );
+      return quiz.items
+        .flatMap((item) => {
+          const groupId = response.assignments[item.id];
+          if (groupId === undefined) return [];
+          return [`${item.text}：${labels.get(groupId) ?? groupId}`];
+        })
+        .join(" / ");
+    }
+    case "match": {
+      if (response.mode !== "match") return "";
+      const rights = new Map(quiz.rights.map((right) => [right.id, right.text]));
+      return quiz.lefts
+        .flatMap((left) => {
+          const rightId = response.pairs[left.id];
+          if (rightId === undefined) return [];
+          return [`${left.text}：${rights.get(rightId) ?? rightId}`];
+        })
+        .join(" / ");
+    }
+    case "relation": {
+      if (response.mode !== "relation") return "";
+      const nodes = new Map(quiz.nodes.map((node) => [node.id, node.text]));
+      return quiz.edges
+        .flatMap((edge) => {
+          const label = response.labels[edge.id];
+          if (label === undefined) return [];
+          return [
+            `${nodes.get(edge.from) ?? edge.from} → ${nodes.get(edge.to) ?? edge.to}：${label}`,
+          ];
+        })
+        .join(" / ");
+    }
+  }
+}
+
 /** 回答を完全一致で採点し、正誤と表示用の正解を返す。 */
 export function gradeObjectiveAnswer(
   quiz: ObjectiveQuiz,

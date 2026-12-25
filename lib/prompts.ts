@@ -4,6 +4,7 @@
  * 事実/背景/推測ラベル必須、不明は「確認できない」、JSONのみ出力。
  */
 import type { ObjectiveQuizFormat } from "./objective-quiz";
+import type { ObjectiveQuiz, QuizAuditIssue } from "./schemas";
 
 export const PROMPT_VERSION = "overview-v3";
 
@@ -141,6 +142,111 @@ export function buildQuizMessages(
     {
       role: "user",
       content: `【記事】\n${source}\n\n上記だけを根拠に、5問の客観問題セットをスキーマ通りのJSONだけで出力してください。`,
+    },
+  ];
+}
+
+export const QUIZ_AUDIT_PROMPT_VERSION = "quiz-audit-v1";
+
+export const QUIZ_AUDIT_SYSTEM = [
+  BASE_RULES,
+  '出力スキーマ: {"approved":boolean,"issues":[{"questionIndex":0-4の整数,"severity":("critical"|"minor"),"code":("wrong_answer"|"ambiguous"|"multiple_correct"|"ungrounded"|"explanation_mismatch"|"quality"|"other"),"reason":string}]}',
+  "- あなたは客観問題セットの独立した監査者です。審査対象は【記事】と【候補問題】（5問のJSON）です。",
+  "- 判定だけを返す。問題文・選択肢・answerId・解説などを書き換えたり、修正版を出力したりしない。",
+  "- issues: 問題ごとの指摘を最大20件。questionIndexは候補問題配列の0始まりの添字（0〜4）。reasonは日本語200字以内で具体的に書く。",
+  "- severityの定義:",
+  "  critical: 正解が誤り、正解が複数または存在しない、記事と矛盾する、記事にない事実・数値・固有名詞を使っている、解説と正解が不一致、形式・制約違反（文字数上限、ID重複、選択肢数、5問・形式重複なし・小論文スキル3種類以上など）。",
+  "  minor: 表現の分かりにくさ、選択肢の質、軽微な曖昧さなど、正解の一意性や事実関係を損なわない問題。",
+  "- approved: criticalが1件もない場合のみtrueにする。criticalが1件以上ある場合はfalseにする。minorだけならtrueにする。",
+  "- 記事に書かれた事実だけを根拠に監査し、確認できないことは「確認できない」と扱う。",
+].join("\n");
+
+/** 5問の監査用messages配列を作る（記事ソース＋候補問題JSON）。 */
+export function buildQuizAuditMessages(input: {
+  source: string;
+  questions: ObjectiveQuiz[];
+}): { role: string; content: string }[] {
+  return [
+    { role: "system", content: QUIZ_AUDIT_SYSTEM },
+    {
+      role: "user",
+      content: [
+        `【記事】\n${input.source}`,
+        `【候補問題】\n${JSON.stringify(input.questions, null, 2)}`,
+        "上記の候補問題5問を監査し、スキーマ通りのJSONだけで判定を出力してください。",
+      ].join("\n\n"),
+    },
+  ];
+}
+
+export const QUIZ_REVISE_PROMPT_VERSION = "quiz-revise-v1";
+
+export const QUIZ_REVISE_SYSTEM = [
+  BASE_RULES,
+  '出力スキーマ: {"questions":[{"mode":"choice"|"order"|"classify"|"match"|"relation", ...}]}',
+  "- 監査で見つかったcritical指摘を直した5問全体の修正版を、元の客観問題と同じスキーマで出力する。",
+  "- 記事外の事実・数値・固有名詞を作らない。根拠は【記事】だけに置く。確認できない事項は「確認できない」と書く。",
+  "- 指摘されていない問題は不要に変えない。ただし5問全体の形式重複なし・小論文スキル3種類以上・制約は守る。",
+  "- 問題はちょうど5問。各modeのJSON形・文字数上限・解説必須・ID制約は元の客観問題と同じルールに従う。",
+].join("\n");
+
+/** 5問の修正用messages配列を作る（記事ソース＋元問題JSON＋critical指摘）。 */
+export function buildQuizReviseMessages(input: {
+  source: string;
+  questions: ObjectiveQuiz[];
+  issues: QuizAuditIssue[];
+}): { role: string; content: string }[] {
+  return [
+    { role: "system", content: QUIZ_REVISE_SYSTEM },
+    {
+      role: "user",
+      content: [
+        `【記事】\n${input.source}`,
+        `【元の5問】\n${JSON.stringify(input.questions, null, 2)}`,
+        `【監査のcritical指摘】\n${JSON.stringify(input.issues, null, 2)}`,
+        "上記の指摘を反映した5問全体の修正版を、スキーマ通りのJSONだけで出力してください。",
+      ].join("\n\n"),
+    },
+  ];
+}
+
+export const OBJECTIVE_FEEDBACK_PROMPT_VERSION = "feedback-v1";
+
+export const OBJECTIVE_FEEDBACK_SYSTEM = [
+  BASE_RULES,
+  '出力スキーマ: {"headline":string,"diagnosis":string,"keyDistinction":string,"nextAction":string,"essayConnection":string}',
+  "- headline: 一言の見出し（60字以内）。",
+  "- diagnosis: 利用者が選んだ具体的な解答に触れ、正解なら良かった点、不正解ならどの区別・手順でつまずいたかを240字以内で説明する。",
+  "- keyDistinction: この問題で押さえるべき区別・原則（160字以内）。",
+  "- nextAction: 次に似た問題を解くときの具体的な行動（160字以内）。",
+  "- essayConnection: 小論文でどう使うか（160字以内）。",
+  "- 入力の【正解】【正誤】を変更しない。正解・不正解の判定を書き換えず、別の答えを正解として扱わない。",
+  "- 利用者の解答は【利用者の解答】の表示文字列を具体的に引用して触れる。",
+  "- 記事文脈と問題にない事実・数値・固有名詞を追加しない（記事外の事実・数値の禁止）。",
+  "- 確認できない事項は「確認できない」と書く。推測を事実と断定しない。",
+  "- 簡潔な日本語で書き、指定した5フィールドだけのJSONを返す。",
+].join("\n");
+
+/** 個別フィードバック用messages配列を作る（記事文脈＋問題＋解答＋正誤＋正解）。 */
+export function buildObjectiveFeedbackMessages(input: {
+  sourceContext: string;
+  question: ObjectiveQuiz;
+  responseText: string;
+  correct: boolean;
+  correctAnswer: string;
+}): { role: string; content: string }[] {
+  return [
+    { role: "system", content: OBJECTIVE_FEEDBACK_SYSTEM },
+    {
+      role: "user",
+      content: [
+        `【記事文脈】\n${input.sourceContext}`,
+        `【問題】\n${JSON.stringify(input.question, null, 2)}`,
+        `【利用者の解答】\n${input.responseText}`,
+        `【正誤】\n${input.correct ? "正解" : "不正解"}`,
+        `【正解】\n${input.correctAnswer}`,
+        "上記を踏まえ、利用者専用の個別フィードバックをスキーマ通りのJSONだけで出力してください。",
+      ].join("\n\n"),
     },
   ];
 }

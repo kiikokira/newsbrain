@@ -622,3 +622,112 @@ export const ObjectiveQuizSetSchema = z
     }
   });
 export type ObjectiveQuizSet = z.infer<typeof ObjectiveQuizSetSchema>;
+
+/* --------------------------------------------------------------------------
+ * 多段検証（監査・修正）と個別フィードバックの契約。
+ * ------------------------------------------------------------------------ */
+
+const objectiveResponseRecord = z
+  .record(objectiveId, objectiveId)
+  .refine((record) => Object.keys(record).length <= 10, {
+    message: "recordのキーは10件以内にしてください",
+  });
+
+const objectiveResponseChoiceSchema = z
+  .object({
+    mode: z.literal("choice"),
+    optionId: objectiveId,
+  })
+  .strict();
+
+const objectiveResponseOrderSchema = z
+  .object({
+    mode: z.literal("order"),
+    order: z.array(objectiveId).max(10),
+  })
+  .strict();
+
+const objectiveResponseClassifySchema = z
+  .object({
+    mode: z.literal("classify"),
+    assignments: objectiveResponseRecord,
+  })
+  .strict();
+
+const objectiveResponseMatchSchema = z
+  .object({
+    mode: z.literal("match"),
+    pairs: objectiveResponseRecord,
+  })
+  .strict();
+
+const objectiveResponseRelationSchema = z
+  .object({
+    mode: z.literal("relation"),
+    labels: objectiveResponseRecord,
+  })
+  .strict();
+
+/** 利用者の客観問題回答（modeで判別する5種のunion）。 */
+export const ObjectiveResponseSchema = z.discriminatedUnion("mode", [
+  objectiveResponseChoiceSchema,
+  objectiveResponseOrderSchema,
+  objectiveResponseClassifySchema,
+  objectiveResponseMatchSchema,
+  objectiveResponseRelationSchema,
+]);
+export type ObjectiveResponse = z.infer<typeof ObjectiveResponseSchema>;
+
+export const QUIZ_AUDIT_SEVERITIES = ["critical", "minor"] as const;
+export type QuizAuditSeverity = (typeof QUIZ_AUDIT_SEVERITIES)[number];
+
+export const QUIZ_AUDIT_CODES = [
+  "wrong_answer",
+  "ambiguous",
+  "multiple_correct",
+  "ungrounded",
+  "explanation_mismatch",
+  "quality",
+  "other",
+] as const;
+export type QuizAuditCode = (typeof QUIZ_AUDIT_CODES)[number];
+
+export const QuizAuditIssueSchema = z
+  .object({
+    questionIndex: z.number().int().min(0).max(4),
+    severity: z.enum(QUIZ_AUDIT_SEVERITIES),
+    code: z.enum(QUIZ_AUDIT_CODES),
+    reason: z.string().trim().min(1).max(200),
+  })
+  .strict();
+export type QuizAuditIssue = z.infer<typeof QuizAuditIssueSchema>;
+
+/** 監査結果。criticalが1件以上ある場合のみapproved=falseを許可する。 */
+export const QuizAuditResultSchema = z
+  .object({
+    approved: z.boolean(),
+    issues: z.array(QuizAuditIssueSchema).max(20),
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    const hasCritical = value.issues.some((issue) => issue.severity === "critical");
+    if (value.approved !== !hasCritical) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "approvedはcriticalの有無と整合させてください",
+      });
+    }
+  });
+export type QuizAuditResult = z.infer<typeof QuizAuditResultSchema>;
+
+/** 回答ごとの個別フィードバック（厳格な5フィールド）。 */
+export const ObjectiveFeedbackSchema = z
+  .object({
+    headline: z.string().trim().min(1).max(60),
+    diagnosis: z.string().trim().min(1).max(240),
+    keyDistinction: z.string().trim().min(1).max(160),
+    nextAction: z.string().trim().min(1).max(160),
+    essayConnection: z.string().trim().min(1).max(160),
+  })
+  .strict();
+export type ObjectiveFeedback = z.infer<typeof ObjectiveFeedbackSchema>;
