@@ -32,6 +32,7 @@ import {
   KnowledgeSchema,
   ObjectiveQuizSchema,
   type EssayKind,
+  type ObjectiveFeedback as PersonalFeedbackData,
   type ObjectiveQuiz,
 } from "../../lib/schemas";
 import ObjectiveQuestion from "../../components/ObjectiveQuestion";
@@ -46,6 +47,11 @@ import {
   skillLabel,
 } from "../../lib/objective-quiz";
 import { createObjectiveAttempt } from "../../lib/objective-attempts";
+import {
+  OBJECTIVE_FEEDBACK_ERROR_FALLBACK,
+  buildFeedbackSourceContext,
+  fetchObjectiveFeedback,
+} from "../../lib/objective-feedback-client";
 import {
   attemptsForRoot,
   rootQuizzes,
@@ -117,6 +123,11 @@ interface ObjectiveGradeResult {
 }
 
 type GradeResult = OldGradeResult | EssayGradeResult | ObjectiveGradeResult;
+
+type PersonalFeedbackState =
+  | { status: "loading" }
+  | { status: "ready"; data: PersonalFeedbackData }
+  | { status: "error"; message: string };
 
 /** objectiveカードの構造化payloadを検証して返す（旧カードはnull）。 */
 function objectivePayload(quiz: QuizEntry): ObjectiveQuiz | null {
@@ -196,6 +207,9 @@ export default function ReviewPage() {
     Record<string, ObjectiveResponse | null>
   >({});
   const [results, setResults] = useState<Record<string, GradeResult>>({});
+  const [personalFeedback, setPersonalFeedback] = useState<
+    Record<string, PersonalFeedbackState>
+  >({});
   const [grading, setGrading] = useState<Record<string, boolean>>({});
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<string | null>(null);
@@ -338,6 +352,9 @@ export default function ReviewPage() {
   const currentEvent = current?.event ?? null;
   const currentDue = current?.due ?? false;
   const currentResult = currentQuiz ? results[currentQuiz.id] : undefined;
+  const currentPersonalFeedback = currentQuiz
+    ? personalFeedback[currentQuiz.id]
+    : undefined;
   const currentIsObjective = currentQuiz
     ? objectivePayload(currentQuiz) !== null
     : false;
@@ -699,6 +716,42 @@ async function saveKnowledgeForArticle(
     }
   }
 
+  function startPersonalFeedback(
+    rootQuizId: string,
+    displayQuiz: QuizEntry & { type: "objective"; payload: ObjectiveQuiz },
+    response: ObjectiveResponse,
+  ) {
+    if (!mountedRef.current) return;
+    const article = articleById.get(displayQuiz.articleId);
+    const sourceContext = buildFeedbackSourceContext(article);
+    setPersonalFeedback((prev) => ({
+      ...prev,
+      [rootQuizId]: { status: "loading" },
+    }));
+    void fetchObjectiveFeedback({
+      sourceContext,
+      question: displayQuiz.payload,
+      response,
+    })
+      .then((data) => {
+        if (!mountedRef.current) return;
+        setPersonalFeedback((prev) => ({
+          ...prev,
+          [rootQuizId]: { status: "ready", data },
+        }));
+      })
+      .catch(() => {
+        if (!mountedRef.current) return;
+        setPersonalFeedback((prev) => ({
+          ...prev,
+          [rootQuizId]: {
+            status: "error",
+            message: OBJECTIVE_FEEDBACK_ERROR_FALLBACK,
+          },
+        }));
+      });
+  }
+
   async function handleObjectiveAnswer(
     rootQuiz: QuizEntry,
     displayQuiz: QuizEntry & { type: "objective"; payload: ObjectiveQuiz },
@@ -742,6 +795,8 @@ async function saveKnowledgeForArticle(
           ? `正解です。次回は ${formatDate(nextDueAt)} に復習します。`
           : `不正解です。間違いを復習に保存しました。次回は ${formatDate(nextDueAt)} に復習します。`,
       );
+      // 保存・結果表示を先に完了し、個別フィードバックは非同期で取得する
+      startPersonalFeedback(rootQuiz.id, displayQuiz, response);
     } catch {
       setNotice("採点できませんでした。もう一度お試しください。");
     } finally {
@@ -1240,6 +1295,19 @@ async function saveKnowledgeForArticle(
                     correct={currentResult.correct}
                     correctAnswer={currentResult.correctAnswer}
                     nextDueAt={currentResult.nextDueAt}
+                    personalFeedback={
+                      currentPersonalFeedback?.status === "ready"
+                        ? currentPersonalFeedback.data
+                        : null
+                    }
+                    personalFeedbackLoading={
+                      currentPersonalFeedback?.status === "loading"
+                    }
+                    personalFeedbackError={
+                      currentPersonalFeedback?.status === "error"
+                        ? currentPersonalFeedback.message
+                        : null
+                    }
                   />
                 )}
                 {currentResult && (

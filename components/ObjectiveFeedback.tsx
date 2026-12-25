@@ -1,7 +1,10 @@
 "use client";
 
 import type { ReactNode } from "react";
-import type { ObjectiveQuiz } from "../lib/schemas";
+import type {
+  ObjectiveFeedback as PersonalFeedback,
+  ObjectiveQuiz,
+} from "../lib/schemas";
 import {
   formatLabel,
   skillForFormat,
@@ -13,6 +16,9 @@ export interface ObjectiveFeedbackProps {
   correct: boolean;
   correctAnswer: string;
   nextDueAt: string;
+  personalFeedback?: PersonalFeedback | null;
+  personalFeedbackLoading?: boolean;
+  personalFeedbackError?: string | null;
 }
 
 function formatDate(iso: string): string {
@@ -28,9 +34,16 @@ export default function ObjectiveFeedback({
   correct,
   correctAnswer,
   nextDueAt,
+  personalFeedback,
+  personalFeedbackLoading,
+  personalFeedbackError,
 }: ObjectiveFeedbackProps): ReactNode {
   const skill = skillForFormat(quiz.format);
   const explanation = quiz.explanation;
+  const showPersonal =
+    Boolean(personalFeedback) ||
+    personalFeedbackLoading === true ||
+    Boolean(personalFeedbackError);
   return (
     <div
       role="status"
@@ -104,6 +117,57 @@ export default function ObjectiveFeedback({
           ※一般知識としての補足であり、記事の記載とは限りません。
         </p>
       </section>
+
+      {showPersonal && (
+        <section className="mt-2">
+          <h3 className="text-xs font-bold text-slate-600 dark:text-slate-300">
+            あなた専用フィードバック
+          </h3>
+          {personalFeedbackLoading ? (
+            <p className="mt-1 break-words text-slate-500 dark:text-slate-400">
+              あなた専用フィードバックを生成中…
+            </p>
+          ) : personalFeedbackError ? (
+            <p className="mt-1 break-words text-slate-500 dark:text-slate-400">
+              {personalFeedbackError}
+            </p>
+          ) : personalFeedback ? (
+            <>
+              <p className="mt-1 break-words font-medium">
+                {personalFeedback.headline}
+              </p>
+              <div className="mt-1">
+                <h4 className="text-xs font-bold text-slate-600 dark:text-slate-300">
+                  診断
+                </h4>
+                <p className="break-words">{personalFeedback.diagnosis}</p>
+              </div>
+              <div className="mt-1">
+                <h4 className="text-xs font-bold text-slate-600 dark:text-slate-300">
+                  押さえる区別
+                </h4>
+                <p className="break-words">
+                  {personalFeedback.keyDistinction}
+                </p>
+              </div>
+              <div className="mt-1">
+                <h4 className="text-xs font-bold text-slate-600 dark:text-slate-300">
+                  次の行動
+                </h4>
+                <p className="break-words">{personalFeedback.nextAction}</p>
+              </div>
+              <div className="mt-1">
+                <h4 className="text-xs font-bold text-slate-600 dark:text-slate-300">
+                  小論文との接続
+                </h4>
+                <p className="break-words">
+                  {personalFeedback.essayConnection}
+                </p>
+              </div>
+            </>
+          ) : null}
+        </section>
+      )}
 
       <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">
         次回 {formatDate(nextDueAt)}

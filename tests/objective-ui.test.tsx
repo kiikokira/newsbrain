@@ -5,9 +5,13 @@ import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import ObjectiveQuestion from "../components/ObjectiveQuestion";
 import ObjectiveFeedback from "../components/ObjectiveFeedback";
-import type { ObjectiveQuiz } from "../lib/schemas";
+import type {
+  ObjectiveFeedback as PersonalFeedback,
+  ObjectiveQuiz,
+} from "../lib/schemas";
 import type { ObjectiveResponse } from "../lib/objective-grading";
 import { skillForFormat, skillLabel } from "../lib/objective-quiz";
+import { OBJECTIVE_FEEDBACK_ERROR_FALLBACK } from "../lib/objective-feedback-client";
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -460,5 +464,107 @@ describe("ObjectiveFeedback", () => {
       skillLabel(skillForFormat(orderQuiz.format)),
     );
     expect(html).toContain(orderQuiz.explanation.background);
+  });
+
+  it("personalFeedbackを渡すと見出し・診断・押さえる区別・次の行動・小論文との接続を順に表示する", () => {
+    const feedback: PersonalFeedback = {
+      headline: "個別見出しテキスト",
+      diagnosis: "個別診断テキスト",
+      keyDistinction: "個別区別テキスト",
+      nextAction: "個別行動テキスト",
+      essayConnection: "個別小論文テキスト",
+    };
+    const html = renderToStaticMarkup(
+      <ObjectiveFeedback
+        quiz={choiceQuiz}
+        correct={false}
+        correctAnswer="本質的な主張"
+        nextDueAt="2026-12-25T00:00:00.000Z"
+        personalFeedback={feedback}
+      />,
+    );
+    const order = [
+      "あなた専用フィードバック",
+      feedback.headline,
+      "診断",
+      feedback.diagnosis,
+      "押さえる区別",
+      feedback.keyDistinction,
+      "次の行動",
+      feedback.nextAction,
+      "小論文との接続",
+      feedback.essayConnection,
+      "次回",
+    ];
+    const indexes = order.map((text) => html.indexOf(text));
+    expect(indexes.every((i) => i >= 0)).toBe(true);
+    expect([...indexes].sort((a, b) => a - b)).toEqual(indexes);
+
+    // 静的解説セクションの後・次回日時の前に表示する
+    expect(html.indexOf("あなた専用フィードバック")).toBeGreaterThan(
+      html.indexOf(choiceQuiz.explanation.background),
+    );
+    expect(html.indexOf(feedback.essayConnection)).toBeLessThan(
+      html.indexOf("次回"),
+    );
+  });
+
+  it("personalFeedbackLoading中は生成中メッセージを表示し、静的解説は残る", () => {
+    const html = renderToStaticMarkup(
+      <ObjectiveFeedback
+        quiz={choiceQuiz}
+        correct={false}
+        correctAnswer="本質的な主張"
+        nextDueAt="2026-12-25T00:00:00.000Z"
+        personalFeedbackLoading={true}
+      />,
+    );
+    expect(html).toContain("あなた専用フィードバック");
+    expect(html).toContain("あなた専用フィードバックを生成中…");
+    expect(html).toContain(choiceQuiz.explanation.correct);
+    expect(html).not.toContain("診断");
+  });
+
+  it("personalFeedbackErrorがあるときは指定フォールバック文言を表示し、静的解説は残る", () => {
+    const html = renderToStaticMarkup(
+      <ObjectiveFeedback
+        quiz={choiceQuiz}
+        correct={false}
+        correctAnswer="本質的な主張"
+        nextDueAt="2026-12-25T00:00:00.000Z"
+        personalFeedbackLoading={false}
+        personalFeedbackError={OBJECTIVE_FEEDBACK_ERROR_FALLBACK}
+      />,
+    );
+    expect(html).toContain("あなた専用フィードバック");
+    expect(html).toContain(OBJECTIVE_FEEDBACK_ERROR_FALLBACK);
+    expect(html).not.toContain("生成中");
+    expect(html).toContain(choiceQuiz.explanation.correct);
+    expect(html).toContain(choiceQuiz.explanation.essayTip);
+  });
+
+  it("personal系propsがすべて未指定・null/falseなら個別フィードバックセクションを表示しない", () => {
+    const unspecified = renderToStaticMarkup(
+      <ObjectiveFeedback
+        quiz={choiceQuiz}
+        correct={false}
+        correctAnswer="本質的な主張"
+        nextDueAt="2026-12-25T00:00:00.000Z"
+      />,
+    );
+    expect(unspecified).not.toContain("あなた専用フィードバック");
+
+    const explicitEmpty = renderToStaticMarkup(
+      <ObjectiveFeedback
+        quiz={choiceQuiz}
+        correct={false}
+        correctAnswer="本質的な主張"
+        nextDueAt="2026-12-25T00:00:00.000Z"
+        personalFeedback={null}
+        personalFeedbackLoading={false}
+        personalFeedbackError={null}
+      />,
+    );
+    expect(explicitEmpty).not.toContain("あなた専用フィードバック");
   });
 });

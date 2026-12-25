@@ -9,9 +9,10 @@ import {
   type LearnEvent,
   type QuizEntry,
 } from "../lib/db";
-import type { ObjectiveQuiz } from "../lib/schemas";
+import type { ObjectiveFeedback, ObjectiveQuiz } from "../lib/schemas";
 import { formatCorrectAnswer } from "../lib/objective-grading";
 import { skillForFormat } from "../lib/objective-quiz";
+import { OBJECTIVE_FEEDBACK_ERROR_FALLBACK } from "../lib/objective-feedback-client";
 import type { Article } from "../lib/validate";
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -111,6 +112,32 @@ interface Mounted {
 const mounted: Mounted[] = [];
 const rootPayload = choicePayload("元の問題文はどれか。", "元の");
 const otherPayload = choicePayload("別記事の問題文はどれか。", "別記事の");
+
+const personalFeedback: ObjectiveFeedback = {
+  headline: "個別フィードバックの見出し",
+  diagnosis: "個別フィードバックの診断",
+  keyDistinction: "個別フィードバックの押さえる区別",
+  nextAction: "個別フィードバックの次の行動",
+  essayConnection: "個別フィードバックの小論文との接続",
+};
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status });
+}
+
+function feedbackResponse(): Response {
+  return jsonResponse({ feedback: personalFeedback });
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
 
 let quizStore: QuizEntry[] = [];
 let attemptStore: AttemptEntry[] = [];
@@ -251,7 +278,12 @@ describe("ReviewPage objective transfer integration", () => {
         excerpt: ["別記事の抜粋"],
       }),
     ];
-    const fetchMock = vi.fn();
+    const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
+      if (url === "/api/analyze/objective-feedback") {
+        return feedbackResponse();
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
     vi.stubGlobal("fetch", fetchMock);
 
     const { container } = await mount(React.createElement(ReviewPage));
@@ -283,14 +315,22 @@ describe("ReviewPage objective transfer integration", () => {
       () => (container.textContent ?? "").includes("不正解"),
       "採点結果表示",
     );
-    await flush();
+    await waitFor(
+      () => (container.textContent ?? "").includes(personalFeedback.headline),
+      "個別フィードバック表示",
+    );
 
-    // AI採点・転用APIのfetchは一切呼ばれない
-    expect(fetchMock).not.toHaveBeenCalled();
+    // AI採点・転用APIのfetchは呼ばれず、個別フィードバックAPIのみ1回呼ばれる
     const gradeCalls = fetchMock.mock.calls.filter(
       (call) => call[0] === "/api/analyze/grade",
     );
     expect(gradeCalls).toHaveLength(0);
+    const transferCalls = fetchMock.mock.calls.filter(
+      (call) => call[0] === "/api/analyze/transfer",
+    );
+    expect(transferCalls).toHaveLength(0);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toBe("/api/analyze/objective-feedback");
 
     // 保存されたAttemptEntryは子ID・ルートID・子記事IDを持つ
     const savedAttempt = attemptStore[attemptStore.length - 1];
@@ -554,5 +594,328 @@ describe("ReviewPage objective transfer integration", () => {
     const text = container.textContent ?? "";
     expect(text).toContain("5問の短答式問題を保存してください");
     expect(text).not.toContain("理解度問題を保存してください");
+  });
+});
+
+describe("ReviewPage objective personal feedback integration", () => {
+  it("回答直後に静的結果を表示し、個別フィードバックを非同期に1回取得して解決後に5要素を表示する", async () => {
+    const root = objectiveQuiz("root-1", "a-root", rootPayload);
+    const second = objectiveQuiz(
+      "root-2",
+      "a-second",
+      choicePayload("2問目の問題文はどれか。", "2問目"),
+    );
+    quizStore = [root, second];
+    articleStore = [
+      makeArticle("a-root", "元記事タイトル", {
+        summary: "元記事の要約",
+        points: ["元記事の要点"],
+        excerpt: ["元記事の抜粋"],
+      }),
+      makeArticle("a-second", "2問目の記事タイトル"),
+    ];
+    const pending = deferred<Response>();
+    const fetchMock = vi.fn((url: string, _init?: RequestInit) => {
+      if (url === "/api/analyze/objective-feedback") return pending.promise;
+      return Promise.reject(new Error(`unexpected fetch: ${url}`));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { container } = await mount(React.createElement(ReviewPage));
+    await waitFor(
+      () => (container.textContent ?? "").includes("元の問題文はどれか。"),
+      "問題表示",
+    );
+    await click(findButton(container, "元の選択肢A"));
+    await click(findButton(container, "回答する"));
+
+    await waitFor(
+      () => (container.textContent ?? "").includes("不正解"),
+      "採点結果表示",
+    );
+    await waitFor(
+      () =>
+        (container.textContent ?? "").includes(
+          "あなた専用フィードバックを生成中…",
+        ),
+      "フィードバック生成中表示",
+    );
+
+    // フィードバックpromiseを保留している間も静的結果は表示される
+    const pendingText = container.textContent ?? "";
+    expect(pendingText).toContain(rootPayload.explanation.correct);
+    expect(pendingText).toContain(rootPayload.explanation.essayTip);
+    expect(pendingText).toContain(rootPayload.explanation.background);
+    expect(pendingText).not.toContain(personalFeedback.headline);
+    // フィードバック待ちで次の問題へのボタンは無効化されない
+    expect(findButton(container, "次の問題へ").disabled).toBe(false);
+
+    const feedbackCalls = () =>
+      fetchMock.mock.calls.filter(
+        (call) => call[0] === "/api/analyze/objective-feedback",
+      );
+    expect(feedbackCalls()).toHaveLength(1);
+
+    await act(async () => {
+      pending.resolve(feedbackResponse());
+    });
+    await waitFor(
+      () =>
+        (container.textContent ?? "").includes(personalFeedback.headline),
+      "個別フィードバック表示",
+    );
+
+    const readyText = container.textContent ?? "";
+    const order = [
+      "あなた専用フィードバック",
+      personalFeedback.headline,
+      "診断",
+      personalFeedback.diagnosis,
+      "押さえる区別",
+      personalFeedback.keyDistinction,
+      "次の行動",
+      personalFeedback.nextAction,
+      "小論文との接続",
+      personalFeedback.essayConnection,
+    ];
+    let lastIndex = -1;
+    for (const text of order) {
+      const index = readyText.indexOf(text);
+      expect(index, text).toBeGreaterThan(lastIndex);
+      lastIndex = index;
+    }
+    expect(readyText).toContain(rootPayload.explanation.correct);
+    expect(readyText).not.toContain("あなた専用フィードバックを生成中…");
+    expect(feedbackCalls()).toHaveLength(1);
+
+    await click(findButton(container, "次の問題へ"));
+    await waitFor(
+      () =>
+        (container.textContent ?? "").includes("2問目の問題文はどれか。"),
+      "次の問題表示",
+    );
+    expect(feedbackCalls()).toHaveLength(1);
+  });
+
+  it("フィードバック取得が502でも例外でも保存は1回だけ・静的解説と次回日時を残してフォールバック文言を表示し、AI採点は呼ばない", async () => {
+    for (const mode of ["502", "reject"] as const) {
+      quizStore = [
+        objectiveQuiz("root-1", "a-root", rootPayload),
+        objectiveQuiz(
+          "root-2",
+          "a-second",
+          choicePayload("2問目の問題文はどれか。", "2問目"),
+        ),
+      ];
+      attemptStore = [];
+      eventStore = [];
+      articleStore = [
+        makeArticle("a-root", "元記事タイトル", {
+          summary: "元記事の要約",
+          excerpt: ["元記事の抜粋"],
+        }),
+        makeArticle("a-second", "2問目の記事タイトル"),
+      ];
+      const fetchMock = vi.fn((url: string, _init?: RequestInit) => {
+        if (url === "/api/analyze/objective-feedback") {
+          if (mode === "502") {
+            return Promise.resolve(
+              jsonResponse({ message: "確認できない" }, 502),
+            );
+          }
+          return Promise.reject(new Error("network down"));
+        }
+        return Promise.reject(new Error(`unexpected fetch: ${url}`));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      const { container, unmount } = await mount(
+        React.createElement(ReviewPage),
+      );
+      await waitFor(
+        () => (container.textContent ?? "").includes("元の問題文はどれか。"),
+        `問題表示(${mode})`,
+      );
+      await click(findButton(container, "元の選択肢A"));
+      await click(findButton(container, "回答する"));
+
+      await waitFor(
+        () => (container.textContent ?? "").includes("不正解"),
+        `採点結果表示(${mode})`,
+      );
+      await waitFor(
+        () =>
+          (container.textContent ?? "").includes(
+            OBJECTIVE_FEEDBACK_ERROR_FALLBACK,
+          ),
+        `フォールバック文言(${mode})`,
+      );
+
+      const text = container.textContent ?? "";
+      expect(text).toContain(rootPayload.explanation.correct);
+      expect(text).toContain(rootPayload.explanation.essayTip);
+      expect(text).toContain(rootPayload.explanation.background);
+      const savedEvent = eventStore[0];
+      expect(savedEvent).toBeDefined();
+      expect(text).toContain(
+        `次回 ${new Date(savedEvent.dueAt).toLocaleString("ja-JP")}`,
+      );
+      expect(text).not.toContain("あなた専用フィードバックを生成中…");
+      expect(findButton(container, "次の問題へ").disabled).toBe(false);
+
+      expect(attemptStore).toHaveLength(1);
+      expect(eventStore).toHaveLength(1);
+      expect(vi.mocked(db.attempts.put)).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(db.learnEvents.put)).toHaveBeenCalledTimes(1);
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetchMock.mock.calls[0][0]).toBe(
+        "/api/analyze/objective-feedback",
+      );
+      expect(
+        fetchMock.mock.calls.some(
+          (call) => call[0] === "/api/analyze/grade",
+        ),
+      ).toBe(false);
+
+      await unmount();
+      vi.mocked(db.attempts.put).mockClear();
+      vi.mocked(db.learnEvents.put).mockClear();
+    }
+  });
+
+  it("個別フィードバックPOST本文に表示中問題の記事文脈・question・responseを送り、correctは含めない", async () => {
+    const root = objectiveQuiz("root-1", "a-root", rootPayload);
+    quizStore = [
+      root,
+      objectiveQuiz(
+        "root-2",
+        "a-second",
+        choicePayload("2問目の問題文はどれか。", "2問目"),
+      ),
+    ];
+    articleStore = [
+      makeArticle("a-root", "元記事タイトル", {
+        summary: "表示中記事の要約",
+        points: ["表示中記事の要点1", "表示中記事の要点2"],
+        excerpt: ["表示中記事の抜粋1", "表示中記事の抜粋2"],
+      }),
+      makeArticle("a-second", "2問目の記事タイトル"),
+    ];
+    const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
+      if (url === "/api/analyze/objective-feedback") return feedbackResponse();
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { container } = await mount(React.createElement(ReviewPage));
+    await waitFor(
+      () => (container.textContent ?? "").includes("元の問題文はどれか。"),
+      "問題表示",
+    );
+    await click(findButton(container, "元の選択肢A"));
+    await click(findButton(container, "回答する"));
+    await waitFor(
+      () =>
+        (container.textContent ?? "").includes(personalFeedback.headline),
+      "個別フィードバック表示",
+    );
+
+    const call = fetchMock.mock.calls.find(
+      (c) => c[0] === "/api/analyze/objective-feedback",
+    );
+    if (!call) throw new Error("feedback fetch not called");
+    const init = call[1] as RequestInit;
+    expect(init.method).toBe("POST");
+    const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+    expect(Object.keys(body).sort()).toEqual([
+      "question",
+      "response",
+      "sourceContext",
+    ]);
+    expect(body.question).toEqual(rootPayload);
+    expect(body.response).toEqual({ mode: "choice", optionId: "o1" });
+    expect(body).not.toHaveProperty("correct");
+    const sourceContext = String(body.sourceContext);
+    for (const part of [
+      "表示中記事の要約",
+      "表示中記事の要点1",
+      "表示中記事の要点2",
+      "表示中記事の抜粋1",
+      "表示中記事の抜粋2",
+    ]) {
+      expect(sourceContext).toContain(part);
+    }
+  });
+
+  it("子問題の回答では子問題の記事文脈を使い、attempt.rootQuizIdはルートIDのまま", async () => {
+    const root = objectiveQuiz("root-1", "a-root", rootPayload);
+    const reusable = objectiveQuiz("reusable-1", "a-other", otherPayload);
+    quizStore = [root, reusable];
+    attemptStore = [makeWrongAttempt(root.id, root.articleId)];
+    eventStore = [makeDueEvent(root.id, root.articleId)];
+    articleStore = [
+      makeArticle("a-root", "元記事タイトル", {
+        summary: "元記事の要約",
+        points: ["元記事の要点"],
+        excerpt: ["元記事の抜粋"],
+      }),
+      makeArticle("a-other", "別記事タイトル", {
+        summary: "別記事の要約",
+        points: ["別記事の要点"],
+        excerpt: ["別記事の抜粋"],
+      }),
+    ];
+    const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
+      if (url === "/api/analyze/objective-feedback") return feedbackResponse();
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { container } = await mount(React.createElement(ReviewPage));
+    await waitFor(
+      () => (container.textContent ?? "").includes("別記事の類題"),
+      "類題表示",
+    );
+    const child = quizStore.find((q) => q.parentQuizId === root.id);
+    expect(child).toBeDefined();
+    if (!child) return;
+
+    await click(findButton(container, "別記事の選択肢A"));
+    await click(findButton(container, "回答する"));
+    await waitFor(
+      () =>
+        (container.textContent ?? "").includes(personalFeedback.headline),
+      "個別フィードバック表示",
+    );
+
+    const call = fetchMock.mock.calls.find(
+      (c) => c[0] === "/api/analyze/objective-feedback",
+    );
+    if (!call) throw new Error("feedback fetch not called");
+    const body = JSON.parse(String((call[1] as RequestInit).body)) as Record<
+      string,
+      unknown
+    >;
+    expect(body.question).toEqual(otherPayload);
+    expect(body.response).toEqual({ mode: "choice", optionId: "o1" });
+    const sourceContext = String(body.sourceContext);
+    expect(sourceContext).toBe(
+      "別記事の要約\n\n別記事の要点\n\n別記事の抜粋",
+    );
+    expect(sourceContext).not.toContain("元記事");
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      "/api/analyze/objective-feedback",
+    );
+
+    const savedAttempt = attemptStore[attemptStore.length - 1];
+    expect(savedAttempt.quizId).toBe(child.id);
+    expect(savedAttempt.rootQuizId).toBe(root.id);
+    expect(savedAttempt.articleId).toBe("a-other");
+    const savedEvent = eventStore[eventStore.length - 1];
+    expect(savedEvent.id).toBe(`learn-${root.id}`);
+    expect(savedEvent.articleId).toBe("a-root");
   });
 });
